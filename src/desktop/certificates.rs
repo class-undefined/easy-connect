@@ -73,6 +73,37 @@ fn resolve_in(
                 ec_compat::modern::parse_sha256_pin(saved.trim())?;
                 Ok(saved.trim().to_owned())
             }
+            // Non-NTFS / redirected Windows folders (FAT32, exFAT, OneDrive, SMB)
+            // may reject hard links; create_new preserves create-only-if-absent semantics.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let mut direct = std::fs::OpenOptions::new();
+                direct.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    direct.mode(0o600);
+                }
+                match direct.open(&path) {
+                    Ok(mut file) => {
+                        file.write_all(pin.as_bytes())?;
+                        file.sync_all()?;
+                        Ok(pin)
+                    }
+                    Err(create_error)
+                        if create_error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        let saved = std::fs::read_to_string(path)?;
+                        ec_compat::modern::parse_sha256_pin(saved.trim())?;
+                        Ok(saved.trim().to_owned())
+                    }
+                    Err(create_error) => Err(create_error).context("无法保存网关证书"),
+                }
+            }
             Err(error) => Err(error).context("无法保存网关证书"),
         }
     })();

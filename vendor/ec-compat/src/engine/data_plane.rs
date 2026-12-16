@@ -2,7 +2,7 @@ use crate::engine::ip_packet::{push_and_extract_ipv4, validate_ipv4_packet};
 use crate::modern::ModernSessionId;
 use crate::modern::{
     ModernCommand, ModernControlRequest, ModernToken, ModernTokenAcquisition, parse_address_reply,
-    validate_channel_reply,
+    parse_lan_address_reply, validate_channel_reply,
 };
 use crate::session_renewal::{self, MaintenanceStatus};
 use crate::special_tls11::SpecialTls11Stream;
@@ -17,12 +17,18 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 // svpnservice 7.6.7: command idle >30 seconds then every 5 seconds;
-// data ICMP heartbeat after >30 seconds without a send. See docs/connection-maintenance.md.
+// data ICMP heartbeat after >30 seconds without a send; receive silence >60 seconds
+// refreshes the data channels. See docs/connection-maintenance.md.
 const COMMAND_IDLE: Duration = Duration::from_secs(35);
 const SEND_IDLE: Duration = Duration::from_secs(31);
 // These are local recovery budgets, not claimed official constants.
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const DATA_ACK_TIMEOUT: Duration = Duration::from_secs(95);
+const RECEIVE_IDLE_REFRESH: Duration = Duration::from_secs(65);
+const TX_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+const TX_STALL_MIN_PACKETS: u32 = 2;
+const TX_STALL_COOLDOWN: Duration = Duration::from_secs(30);
+const TX_STALL_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(3),
     Duration::from_secs(5),
@@ -56,37 +62,157 @@ impl Records for SpecialTls11Stream {
 
 type Dial = dyn Fn(Kind, &Shared) -> Result<Box<dyn Records>> + Send + Sync;
 
-#[derive(Default)]
-struct ReceiveLiveness {
-    heartbeat_supported: bool,
-    pending: Option<Instant>,
+#[derive(Clone, Copy, Debug)]
+struct LivenessPolicy {
+    send_idle: Duration,
+    data_ack_timeout: Duration,
+    receive_idle_refresh: Duration,
+    tx_stall_timeout: Duration,
+    tx_stall_min_packets: u32,
+    tx_stall_cooldown: Duration,
+    tx_stall_max_cooldown: Duration,
 }
-impl ReceiveLiveness {
-    fn heartbeat_sent(&mut self, now: Instant) {
-        // Learn support from a valid reply before using it as a timeout signal.
-        // Some gateways do not echo these probes; silence alone cannot prove
-        // that a receive channel which never acknowledged them has failed.
-        if self.heartbeat_supported && self.pending.is_none() {
-            self.pending = Some(now + DATA_ACK_TIMEOUT);
+
+impl Default for LivenessPolicy {
+    fn default() -> Self {
+        Self {
+            send_idle: SEND_IDLE,
+            data_ack_timeout: DATA_ACK_TIMEOUT,
+            receive_idle_refresh: RECEIVE_IDLE_REFRESH,
+            tx_stall_timeout: TX_STALL_TIMEOUT,
+            tx_stall_min_packets: TX_STALL_MIN_PACKETS,
+            tx_stall_cooldown: TX_STALL_COOLDOWN,
+            tx_stall_max_cooldown: TX_STALL_MAX_COOLDOWN,
         }
     }
-    fn observe(&mut self, heartbeat_reply: bool) {
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LivenessAction {
+    HeartbeatTimeout,
+    TxStall,
+    IdleRefresh,
+}
+
+struct ReceiveLiveness {
+    policy: LivenessPolicy,
+    heartbeat_supported: bool,
+    heartbeat_pending: Option<Instant>,
+    last_receive: Instant,
+    unanswered_tx_since: Option<Instant>,
+    unanswered_tx_packets: u32,
+    stall_cooldown_until: Option<Instant>,
+    stall_streak: u32,
+}
+
+impl ReceiveLiveness {
+    fn new(now: Instant, policy: LivenessPolicy) -> Self {
+        Self {
+            policy,
+            heartbeat_supported: false,
+            heartbeat_pending: None,
+            last_receive: now,
+            unanswered_tx_since: None,
+            unanswered_tx_packets: 0,
+            stall_cooldown_until: None,
+            stall_streak: 0,
+        }
+    }
+
+    fn record_real_send(&mut self, now: Instant) -> bool {
+        if self.stall_cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.stall_cooldown_until = None;
+        self.unanswered_tx_since.get_or_insert(now);
+        let previous = self.unanswered_tx_packets;
+        self.unanswered_tx_packets = previous.saturating_add(1);
+        previous < self.policy.tx_stall_min_packets
+            && self.unanswered_tx_packets >= self.policy.tx_stall_min_packets
+    }
+
+    fn heartbeat_sent(&mut self, now: Instant) {
+        // Learn support from a valid reply before using it as a heartbeat-ack signal.
+        // Gateways that do not echo these probes are covered by IdleRefresh and TxStall.
+        if self.heartbeat_supported && self.heartbeat_pending.is_none() {
+            self.heartbeat_pending = Some(now + self.policy.data_ack_timeout);
+        }
+    }
+
+    fn observe(&mut self, now: Instant, heartbeat_reply: bool) {
         self.heartbeat_supported |= heartbeat_reply;
         // Any authenticated IPv4 traffic proves the receive path is alive.
-        self.pending = None;
+        self.heartbeat_pending = None;
+        self.last_receive = now;
+        self.unanswered_tx_since = None;
+        self.unanswered_tx_packets = 0;
+        self.stall_cooldown_until = None;
+        self.stall_streak = 0;
     }
-    fn expired(&mut self, now: Instant) -> bool {
-        if self.pending.is_some_and(|deadline| now >= deadline) {
-            self.pending = None;
-            true
-        } else {
-            false
+
+    fn receive_reconnected(&mut self, now: Instant) {
+        // Reset per-socket silence/pending counters without clearing stall cooldown,
+        // so probing a genuinely offline intranet host cannot loop refreshes.
+        self.heartbeat_pending = None;
+        self.last_receive = now;
+        self.unanswered_tx_since = None;
+        self.unanswered_tx_packets = 0;
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<LivenessAction> {
+        if self
+            .heartbeat_pending
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.heartbeat_pending = None;
+            self.last_receive = now;
+            return Some(LivenessAction::HeartbeatTimeout);
         }
+        if self.unanswered_tx_packets >= self.policy.tx_stall_min_packets
+            && self
+                .unanswered_tx_since
+                .is_some_and(|since| now >= since + self.policy.tx_stall_timeout)
+        {
+            let shift = self.stall_streak.min(4);
+            let cooldown = self
+                .policy
+                .tx_stall_cooldown
+                .saturating_mul(1_u32 << shift)
+                .min(self.policy.tx_stall_max_cooldown);
+            self.stall_streak = self.stall_streak.saturating_add(1);
+            self.stall_cooldown_until = Some(now + cooldown);
+            self.unanswered_tx_since = None;
+            self.unanswered_tx_packets = 0;
+            self.last_receive = now;
+            return Some(LivenessAction::TxStall);
+        }
+        if !self.heartbeat_supported && now >= self.last_receive + self.policy.receive_idle_refresh
+        {
+            self.last_receive = now;
+            return Some(LivenessAction::IdleRefresh);
+        }
+        None
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let mut earliest = self.heartbeat_pending;
+        if self.unanswered_tx_packets >= self.policy.tx_stall_min_packets
+            && let Some(since) = self.unanswered_tx_since
+        {
+            let deadline = since + self.policy.tx_stall_timeout;
+            earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+        }
+        if !self.heartbeat_supported {
+            let deadline = self.last_receive + self.policy.receive_idle_refresh;
+            earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+        }
+        earliest
     }
 }
 
 struct Shared {
     stopped: AtomicBool,
+    receive_refresh: AtomicBool,
     sockets: Mutex<[Option<TcpStream>; 3]>,
     wake: Condvar,
     activity: Mutex<Instant>,
@@ -94,6 +220,7 @@ struct Shared {
     events: tokio::sync::mpsc::Sender<()>,
     token: ModernToken,
     address: Ipv4Addr,
+    heartbeat_target: Option<Ipv4Addr>,
     peer: SocketAddr,
     dial: Arc<Dial>,
     retry_delays: Vec<Duration>,
@@ -102,6 +229,12 @@ struct Shared {
 impl Shared {
     fn running(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
+    }
+    fn heartbeat_target(&self) -> Option<Ipv4Addr> {
+        self.heartbeat_target.or(match self.peer.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
     }
     fn register(&self, kind: Kind, socket: &TcpStream) -> Result<()> {
         let mut sockets = self
@@ -119,7 +252,7 @@ impl Shared {
             self.receive_liveness
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .pending = None;
+                .receive_reconnected(Instant::now());
         }
         Ok(())
     }
@@ -157,9 +290,26 @@ impl Shared {
     }
     fn invalidate_data(&self) {
         let sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.running() {
+            return;
+        }
+        self.receive_refresh.store(true, Ordering::Release);
         for socket in sockets[1..].iter().flatten() {
             let _ = socket.shutdown(Shutdown::Both);
         }
+    }
+    fn request_receive_refresh(&self) {
+        let sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.running() {
+            return;
+        }
+        self.receive_refresh.store(true, Ordering::Release);
+        if let Some(socket) = &sockets[Kind::Receive as usize] {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+    fn take_receive_refresh(&self) -> bool {
+        self.receive_refresh.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -169,6 +319,27 @@ struct Channel {
     shared: Arc<Shared>,
 }
 impl Channel {
+    /// Proactively replaces a channel without fault escalation or initial backoff.
+    /// Returns `Ok(true)` if the direct dial failed and fell back to `recover()`.
+    fn refresh(&mut self) -> Result<bool> {
+        if !self.shared.running() {
+            return Err(Error("VPN transport stopped".into()));
+        }
+        match (self.shared.dial)(self.kind, &self.shared) {
+            Ok(stream) if self.shared.running() => {
+                self.stream = stream;
+                Ok(false)
+            }
+            Ok(_) => Err(Error("VPN transport stopped".into())),
+            Err(error) => {
+                if self.shared.running() {
+                    eprintln!("VPN {:?} channel refresh failed: {error}", self.kind);
+                }
+                self.recover()?;
+                Ok(true)
+            }
+        }
+    }
     fn recover(&mut self) -> Result<()> {
         self.shared.fault(self.kind);
         for (attempt, delay) in self.shared.retry_delays.iter().enumerate() {
@@ -178,8 +349,12 @@ impl Channel {
             match (self.shared.dial)(self.kind, &self.shared) {
                 Ok(stream) if self.shared.running() => {
                     self.stream = stream;
-                    if self.kind == Kind::Control {
-                        self.shared.invalidate_data();
+                    match self.kind {
+                        Kind::Control => self.shared.invalidate_data(),
+                        // A broken Send channel often accompanies a silently stale
+                        // Receive socket (or gateway rebinding on Send reconnect).
+                        Kind::Send => self.shared.request_receive_refresh(),
+                        Kind::Receive => {}
                     }
                     eprintln!("VPN {:?} channel recovered", self.kind);
                     return Ok(());
@@ -242,7 +417,9 @@ impl EasyConnectDataPlane {
         control.write_application_data(
             ModernControlRequest::new(ModernCommand::RequestAddress, &token, None)?.as_bytes(),
         )?;
-        let address = parse_address_reply(&control.read_application_data(128)?)?;
+        let address_reply = control.read_application_data(128)?;
+        let address = parse_address_reply(&address_reply)?;
+        let heartbeat_target = parse_lan_address_reply(&address_reply);
         if address.is_unspecified() {
             return Err(Error(
                 "gateway returned an unspecified virtual address".into(),
@@ -293,15 +470,18 @@ impl EasyConnectDataPlane {
             Ok(Box::new(stream))
         });
         let (events, health_events) = tokio::sync::mpsc::channel(1);
+        let now = Instant::now();
         let shared = Arc::new(Shared {
             stopped: AtomicBool::new(false),
+            receive_refresh: AtomicBool::new(false),
             sockets: Mutex::new([None, None, None]),
             wake: Condvar::new(),
-            activity: Mutex::new(Instant::now()),
-            receive_liveness: Mutex::new(ReceiveLiveness::default()),
+            activity: Mutex::new(now),
+            receive_liveness: Mutex::new(ReceiveLiveness::new(now, LivenessPolicy::default())),
             events,
             token,
             address,
+            heartbeat_target,
             peer,
             dial,
             retry_delays: RETRY_DELAYS.to_vec(),
@@ -442,17 +622,30 @@ pub struct PacketSender {
 impl PacketSender {
     pub fn send_ipv4(&mut self, packet: &[u8]) -> Result<()> {
         validate_ipv4_packet(packet, Some(self.shared.address))?;
-        let mut channel = self
-            .channel
-            .lock()
-            .map_err(|_| Error("VPN send lock poisoned".into()))?;
-        channel.write(packet)?;
-        *self
+        {
+            let mut channel = self
+                .channel
+                .lock()
+                .map_err(|_| Error("VPN send lock poisoned".into()))?;
+            channel.write(packet)?;
+        }
+        let now = Instant::now();
+        let mut activity = self
             .shared
             .activity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        self.shared.wake.notify_all();
+            .unwrap_or_else(|e| e.into_inner());
+        *activity = now;
+        let armed_stall = self
+            .shared
+            .receive_liveness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_real_send(now);
+        drop(activity);
+        if armed_stall {
+            self.shared.wake.notify_all();
+        }
         Ok(())
     }
 }
@@ -473,11 +666,15 @@ impl PacketReceiver {
             let chunk = match self.channel.stream.read(16 * 1024) {
                 Ok(chunk) => chunk,
                 Err(error) => {
-                    if self.channel.shared.running() {
-                        eprintln!("VPN Receive channel read failed: {error}");
-                    }
                     self.buffered.clear();
-                    self.channel.recover()?;
+                    if self.channel.shared.take_receive_refresh() {
+                        self.channel.refresh()?;
+                    } else {
+                        if self.channel.shared.running() {
+                            eprintln!("VPN Receive channel read failed: {error}");
+                        }
+                        self.channel.recover()?;
+                    }
                     continue;
                 }
             };
@@ -497,8 +694,7 @@ impl PacketReceiver {
         if reply && !live.heartbeat_supported {
             eprintln!("VPN data heartbeat confirmed");
         }
-        live.observe(reply);
-        state.wake.notify_all();
+        live.observe(Instant::now(), reply);
     }
 }
 
@@ -605,33 +801,66 @@ fn maintain_control_with_timing(mut channel: Channel, idle: Duration, ack_timeou
 
 fn maintain_sender(channel: Arc<Mutex<Channel>>, shared: Arc<Shared>) {
     while shared.running() {
-        let mut live = shared
-            .receive_liveness
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let expired = live.expired(now);
-        let probe_due = live
-            .pending
-            .map(|deadline| deadline.saturating_duration_since(now));
-        drop(live);
-        if expired {
-            shared.fault(Kind::Receive);
-            eprintln!("VPN data heartbeat acknowledgement timed out; reopening receive channel");
-            let sockets = shared.sockets.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(socket) = &sockets[Kind::Receive as usize] {
-                let _ = socket.shutdown(Shutdown::Both);
+        let (action, send_idle) = {
+            let activity = shared.activity.lock().unwrap_or_else(|e| e.into_inner());
+            if !shared.running() {
+                break;
             }
-        }
-        let activity = shared.activity.lock().unwrap_or_else(|e| e.into_inner());
-        let send_due = SEND_IDLE.saturating_sub(activity.elapsed());
-        let due = probe_due.map_or(send_due, |probe| probe.min(send_due));
-        if !due.is_zero() {
-            let _ = shared.wake.wait_timeout(activity, due);
+            let now = Instant::now();
+            let (action, probe_due, send_idle) = {
+                let mut live = shared
+                    .receive_liveness
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let action = live.poll(now);
+                let due = live
+                    .next_deadline()
+                    .map(|deadline| deadline.saturating_duration_since(now));
+                (action, due, live.policy.send_idle)
+            };
+            if let Some(action) = action {
+                (Some(action), send_idle)
+            } else {
+                let send_due = send_idle.saturating_sub(now.saturating_duration_since(*activity));
+                let due = probe_due.map_or(send_due, |probe| probe.min(send_due));
+                if !due.is_zero() {
+                    let _ = shared.wake.wait_timeout(activity, due);
+                    continue;
+                }
+                (None, send_idle)
+            }
+        };
+        if let Some(action) = action {
+            match action {
+                LivenessAction::HeartbeatTimeout => {
+                    shared.fault(Kind::Receive);
+                    eprintln!(
+                        "VPN data heartbeat acknowledgement timed out; refreshing data channels"
+                    );
+                }
+                LivenessAction::TxStall => {
+                    eprintln!(
+                        "VPN data plane stalled without inbound traffic; refreshing data channels"
+                    );
+                }
+                LivenessAction::IdleRefresh => {}
+            }
+            let Ok(mut send_channel) = channel.lock() else {
+                shared.shutdown();
+                break;
+            };
+            let already_refreshed_receive = match send_channel.refresh() {
+                Ok(recovered) => recovered,
+                Err(_) => break,
+            };
+            drop(send_channel);
+            *shared.activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            if !already_refreshed_receive {
+                shared.request_receive_refresh();
+            }
             continue;
         }
-        drop(activity);
-        let mut channel = match channel.lock() {
+        let mut send_channel = match channel.lock() {
             Ok(channel) => channel,
             Err(_) => {
                 shared.shutdown();
@@ -644,21 +873,19 @@ fn maintain_sender(channel: Arc<Mutex<Channel>>, shared: Arc<Shared>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .elapsed()
-            < SEND_IDLE
+            < send_idle
         {
             continue;
         }
-        let peer = match shared.peer.ip() {
-            std::net::IpAddr::V4(ip) => ip,
-            _ => {
-                shared.shutdown();
-                break;
-            }
+        let Some(target) = shared.heartbeat_target() else {
+            shared.shutdown();
+            break;
         };
-        let packet = data_heartbeat(shared.address, peer, &shared.token);
-        if channel.write(&packet).is_err() {
+        let packet = data_heartbeat(shared.address, target, &shared.token);
+        if send_channel.write(&packet).is_err() {
             break;
         }
+        drop(send_channel);
         let now = Instant::now();
         *shared.activity.lock().unwrap_or_else(|e| e.into_inner()) = now;
         shared
@@ -735,17 +962,28 @@ mod tests {
         dial: Arc<Dial>,
         delays: Vec<Duration>,
     ) -> (Arc<Shared>, tokio::sync::mpsc::Receiver<()>) {
-        let (events, receiver) = tokio::sync::mpsc::channel(1);
+        shared_with_policy(dial, delays, LivenessPolicy::default(), None)
+    }
+    fn shared_with_policy(
+        dial: Arc<Dial>,
+        delays: Vec<Duration>,
+        policy: LivenessPolicy,
+        heartbeat_target: Option<Ipv4Addr>,
+    ) -> (Arc<Shared>, tokio::sync::mpsc::Receiver<()>) {
+        let (events, receiver) = tokio::sync::mpsc::channel(4);
+        let now = Instant::now();
         (
             Arc::new(Shared {
                 stopped: AtomicBool::new(false),
+                receive_refresh: AtomicBool::new(false),
                 sockets: Mutex::new([None, None, None]),
                 wake: Condvar::new(),
-                activity: Mutex::new(Instant::now()),
-                receive_liveness: Mutex::new(ReceiveLiveness::default()),
+                activity: Mutex::new(now),
+                receive_liveness: Mutex::new(ReceiveLiveness::new(now, policy)),
                 events,
                 token: token(),
                 address: "192.0.2.8".parse().unwrap(),
+                heartbeat_target,
                 peer: "198.51.100.9:4430".parse().unwrap(),
                 dial,
                 retry_delays: delays,
@@ -1193,19 +1431,300 @@ mod tests {
     #[test]
     fn data_probe_timeout_requires_confirmed_support_and_clears_on_any_receive() {
         let now = Instant::now();
-        let mut live = ReceiveLiveness::default();
+        let mut live = ReceiveLiveness::new(now, LivenessPolicy::default());
         live.heartbeat_sent(now);
-        assert!(!live.expired(now + DATA_ACK_TIMEOUT));
-        live.observe(true);
-        live.heartbeat_sent(now);
+        assert_eq!(live.poll(now + Duration::from_secs(64)), None);
+        // Without confirmed heartbeat echoes, idle silence refreshes at RECEIVE_IDLE_REFRESH.
+        assert_eq!(
+            live.poll(now + RECEIVE_IDLE_REFRESH),
+            Some(LivenessAction::IdleRefresh)
+        );
+        // Once heartbeat echoes are confirmed, IdleRefresh yields to HeartbeatTimeout.
+        let t1 = now + Duration::from_secs(70);
+        live.observe(t1, true);
+        live.heartbeat_sent(t1);
         // A subsequent send must not extend the original outstanding deadline.
-        live.heartbeat_sent(now + Duration::from_secs(31));
-        assert!(!live.expired(now + Duration::from_secs(94)));
-        assert!(live.expired(now + DATA_ACK_TIMEOUT));
-        assert!(!live.expired(now + DATA_ACK_TIMEOUT));
-        live.heartbeat_sent(now);
-        live.observe(false);
-        assert!(!live.expired(now + DATA_ACK_TIMEOUT));
+        live.heartbeat_sent(t1 + Duration::from_secs(31));
+        assert_eq!(live.poll(t1 + Duration::from_secs(94)), None);
+        assert_eq!(
+            live.poll(t1 + DATA_ACK_TIMEOUT),
+            Some(LivenessAction::HeartbeatTimeout)
+        );
+        assert_eq!(live.poll(t1 + DATA_ACK_TIMEOUT), None);
+        live.heartbeat_sent(t1 + DATA_ACK_TIMEOUT);
+        live.observe(t1 + DATA_ACK_TIMEOUT + Duration::from_secs(1), false);
+        assert_eq!(live.poll(t1 + DATA_ACK_TIMEOUT * 2), None);
+    }
+
+    #[test]
+    fn active_tx_without_rx_triggers_stall_recovery_and_respects_cooldown() {
+        let now = Instant::now();
+        let mut live = ReceiveLiveness::new(now, LivenessPolicy::default());
+        // Single stray outbound packet does not arm stall recovery.
+        assert!(!live.record_real_send(now));
+        assert_eq!(live.poll(now + TX_STALL_TIMEOUT), None);
+        // Second unanswered outbound packet arms the stall timer anchored at the first send.
+        assert!(live.record_real_send(now + Duration::from_secs(1)));
+        // Third send does not re-notify or push out the original deadline.
+        assert!(!live.record_real_send(now + Duration::from_secs(3)));
+        assert_eq!(live.poll(now + Duration::from_secs(11)), None);
+        assert_eq!(
+            live.poll(now + TX_STALL_TIMEOUT),
+            Some(LivenessAction::TxStall)
+        );
+        // During cooldown (30s), further sends to a dead host do not re-arm stall recovery.
+        let t_stall = now + TX_STALL_TIMEOUT;
+        assert!(!live.record_real_send(t_stall + Duration::from_secs(1)));
+        assert!(!live.record_real_send(t_stall + Duration::from_secs(2)));
+        assert_eq!(live.poll(t_stall + Duration::from_secs(20)), None);
+        // After cooldown expires, new unanswered sends arm again and double the next cooldown.
+        let t_after = t_stall + TX_STALL_COOLDOWN;
+        assert!(!live.record_real_send(t_after));
+        assert!(live.record_real_send(t_after + Duration::from_secs(1)));
+        assert_eq!(
+            live.poll(t_after + TX_STALL_TIMEOUT),
+            Some(LivenessAction::TxStall)
+        );
+        let t_stall2 = t_after + TX_STALL_TIMEOUT;
+        assert!(!live.record_real_send(t_stall2 + Duration::from_secs(59)));
+        // Receiving any valid packet immediately clears both pending stall and cooldown.
+        live.observe(t_stall2 + Duration::from_secs(5), false);
+        assert!(!live.record_real_send(t_stall2 + Duration::from_secs(6)));
+        assert!(live.record_real_send(t_stall2 + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn send_recovery_invalidates_receive_and_refreshes_without_extra_fault() {
+        use std::io::Read;
+        let receive_dials = Arc::new(AtomicUsize::new(0));
+        let receive_dials_clone = receive_dials.clone();
+        let reply_packet = data_heartbeat(
+            "198.51.100.9".parse().unwrap(),
+            "192.0.2.8".parse().unwrap(),
+            &token(),
+        );
+        let reply_clone = reply_packet.clone();
+        let (state, mut events) = shared(
+            Arc::new(move |kind, _| match kind {
+                Kind::Send => Ok(Box::new(script(Default::default()))),
+                Kind::Receive => {
+                    receive_dials_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(Script {
+                        writes: Default::default(),
+                        fail_write: false,
+                        reads: VecDeque::from([Ok(reply_clone.clone())]),
+                    }))
+                }
+                Kind::Control => panic!("unexpected control dial"),
+            }),
+            vec![Duration::from_secs(3600)],
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let receive_socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        state.register(Kind::Receive, &receive_socket).unwrap();
+
+        // Simulate Send channel failure recovering, then verify Receive refreshes immediately.
+        let (send_state, mut send_events) = shared(state.dial.clone(), vec![Duration::ZERO]);
+        send_state.register(Kind::Receive, &receive_socket).unwrap();
+        let mut send_state_channel = Channel {
+            kind: Kind::Send,
+            stream: Box::new(Script {
+                writes: Default::default(),
+                fail_write: true,
+                reads: VecDeque::new(),
+            }),
+            shared: send_state.clone(),
+        };
+        send_state_channel.write(b"outbound packet").unwrap();
+        // Send recovery must have shut down the old Receive socket and flagged immediate refresh.
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(send_events.try_recv().is_ok());
+        assert!(send_events.try_recv().is_err());
+        assert!(send_state.take_receive_refresh());
+
+        // On a state with a 1-hour retry backoff, proactive Receive refresh must still complete immediately.
+        state.request_receive_refresh();
+        let mut receiver = PacketReceiver {
+            channel: Channel {
+                kind: Kind::Receive,
+                stream: Box::new(Script {
+                    writes: Default::default(),
+                    fail_write: false,
+                    reads: VecDeque::from([Err(Error(
+                        "EOF from invalidated receive socket".into(),
+                    ))]),
+                }),
+                shared: state.clone(),
+            },
+            buffered: Zeroizing::new(Vec::new()),
+        };
+        let started = Instant::now();
+        assert_eq!(receiver.receive_ipv4().unwrap(), reply_packet);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(receive_dials.load(Ordering::SeqCst), 1);
+        // No additional portal fault was emitted by the proactive Receive refresh.
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn tx_stall_refreshes_send_and_unblocks_blackholed_receive_channel() {
+        use std::io::Read;
+        let policy = LivenessPolicy {
+            send_idle: Duration::from_secs(60),
+            data_ack_timeout: Duration::from_secs(60),
+            receive_idle_refresh: Duration::from_secs(60),
+            tx_stall_timeout: Duration::from_millis(40),
+            tx_stall_min_packets: 2,
+            tx_stall_cooldown: Duration::from_secs(30),
+            tx_stall_max_cooldown: Duration::from_secs(60),
+        };
+        let send_dials = Arc::new(AtomicUsize::new(0));
+        let send_dials_clone = send_dials.clone();
+        let (state, mut events) = shared_with_policy(
+            Arc::new(move |kind, _| {
+                assert_eq!(kind, Kind::Send);
+                send_dials_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(script(Default::default())))
+            }),
+            vec![Duration::ZERO],
+            policy,
+            Some("14.15.14.1".parse().unwrap()),
+        );
+        assert_eq!(
+            state.heartbeat_target(),
+            Some("14.15.14.1".parse().unwrap())
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let receive_socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receive_peer, _) = listener.accept().unwrap();
+        receive_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        state.register(Kind::Receive, &receive_socket).unwrap();
+
+        let send_channel = Arc::new(Mutex::new(Channel {
+            kind: Kind::Send,
+            stream: Box::new(script(Default::default())),
+            shared: state.clone(),
+        }));
+        let mut sender = PacketSender {
+            channel: send_channel.clone(),
+            shared: state.clone(),
+        };
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || maintain_sender(send_channel, worker_state));
+
+        // Continuously send valid IPv4 packets while zero inbound packets arrive.
+        let packet = data_heartbeat(
+            "192.0.2.8".parse().unwrap(),
+            "192.168.10.2".parse().unwrap(),
+            &token(),
+        );
+        sender.send_ipv4(&packet).unwrap();
+        sender.send_ipv4(&packet).unwrap();
+
+        // Stall detector must wake maintain_sender, refresh Send, and shut down Receive.
+        assert_eq!(receive_peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(send_dials.load(Ordering::SeqCst), 1);
+        assert!(state.take_receive_refresh());
+        // Successful proactive refresh must not trigger spurious portal queries.
+        assert!(events.try_recv().is_err());
+
+        state.shutdown();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn idle_silence_refreshes_non_echoing_data_channels_without_portal_fault() {
+        use std::io::Read;
+        let policy = LivenessPolicy {
+            send_idle: Duration::from_secs(60),
+            data_ack_timeout: Duration::from_secs(60),
+            receive_idle_refresh: Duration::from_millis(35),
+            tx_stall_timeout: Duration::from_secs(60),
+            tx_stall_min_packets: 2,
+            tx_stall_cooldown: Duration::from_secs(30),
+            tx_stall_max_cooldown: Duration::from_secs(60),
+        };
+        let send_dials = Arc::new(AtomicUsize::new(0));
+        let send_dials_clone = send_dials.clone();
+        let (state, mut events) = shared_with_policy(
+            Arc::new(move |kind, _| {
+                assert_eq!(kind, Kind::Send);
+                send_dials_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(script(Default::default())))
+            }),
+            vec![Duration::ZERO],
+            policy,
+            None,
+        );
+        assert_eq!(
+            state.heartbeat_target(),
+            Some("198.51.100.9".parse().unwrap())
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let receive_socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receive_peer, _) = listener.accept().unwrap();
+        receive_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        state.register(Kind::Receive, &receive_socket).unwrap();
+
+        let send_channel = Arc::new(Mutex::new(Channel {
+            kind: Kind::Send,
+            stream: Box::new(script(Default::default())),
+            shared: state.clone(),
+        }));
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || maintain_sender(send_channel, worker_state));
+
+        assert_eq!(receive_peer.read(&mut [0]).unwrap(), 0);
+        assert!(send_dials.load(Ordering::SeqCst) >= 1);
+        assert!(state.take_receive_refresh());
+        assert!(events.try_recv().is_err());
+
+        state.shutdown();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn failed_proactive_refresh_falls_back_to_fault_recovery() {
+        use std::io::Read;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+        let (state, mut events) = shared(
+            Arc::new(move |kind, _| {
+                assert_eq!(kind, Kind::Send);
+                if attempts_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(Error("direct refresh failed".into()));
+                }
+                Ok(Box::new(script(Default::default())))
+            }),
+            vec![Duration::ZERO; 3],
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let receive_socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receive_peer, _) = listener.accept().unwrap();
+        receive_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        state.register(Kind::Receive, &receive_socket).unwrap();
+
+        let mut channel = Channel {
+            kind: Kind::Send,
+            stream: Box::new(script(Default::default())),
+            shared: state.clone(),
+        };
+        // Direct refresh fails, triggering recover() which reports a fault and invalidates Receive.
+        assert!(channel.refresh().unwrap());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(events.try_recv().is_ok());
+        assert_eq!(receive_peer.read(&mut [0]).unwrap(), 0);
+        assert!(state.take_receive_refresh());
     }
 
     #[test]

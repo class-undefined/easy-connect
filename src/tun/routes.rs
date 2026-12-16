@@ -230,54 +230,71 @@ impl RouteCommands for SystemRoutes {
     #[cfg(target_os = "windows")]
     fn change(&self, add: bool, cidr: Cidr, interface: &str) -> Result<()> {
         let prefix = format!("prefix={}", cidr.text());
-        let alias = format!("interface={interface}");
-        let mut command = crate::windows::command("netsh.exe");
-        command.args([
-            "interface",
-            "ipv4",
-            if add { "add" } else { "delete" },
-            "route",
-            &prefix,
-            &alias,
-            "store=active",
-        ]);
-        if add {
-            command.args(["nexthop=0.0.0.0", "metric=5"]);
-        }
-        let output = command.output()?;
-        if !output.status.success() {
-            bail!(
-                "Windows route operation failed: {}",
-                String::from_utf8_lossy(&output.stdout)
+        let target = format!("interface={interface}");
+        let attempts = if add { 5 } else { 1 };
+        let mut last_error = String::new();
+        for attempt in 0..attempts {
+            let mut command = crate::windows::command("netsh.exe");
+            command.args([
+                "interface",
+                "ipv4",
+                if add { "add" } else { "delete" },
+                "route",
+                &prefix,
+                &target,
+                "store=active",
+            ]);
+            if add {
+                command.args(["nexthop=0.0.0.0", "metric=1"]);
+            }
+            let output = command.output()?;
+            if output.status.success() {
+                return Ok(());
+            }
+            // A reopened Wintun adapter or retry after a race may already carry
+            // this exact route on our interface; treat that as installed.
+            if add
+                && self
+                    .snapshot()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|table| table.contains(&(cidr, interface.to_owned())))
+            {
+                return Ok(());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = match (stdout.is_empty(), stderr.is_empty()) {
+                (false, false) => format!("{stdout}; {stderr}"),
+                (false, true) => stdout,
+                (true, false) => stderr,
+                (true, true) => "no output".into(),
+            };
+            last_error = format!(
+                "exit {:?} ({} {} on interface {}): {detail}",
+                output.status.code(),
+                if add { "add" } else { "delete" },
+                cidr.text(),
+                interface
             );
+            if attempt + 1 < attempts {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
         }
-        Ok(())
+        bail!("Windows route operation failed: {last_error}");
     }
     #[cfg(target_os = "windows")]
     fn snapshot(&self) -> Result<Option<BTreeSet<(Cidr, String)>>> {
         let output = crate::windows::powershell(
-            "ConvertTo-Json -Compress -InputObject @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object DestinationPrefix,InterfaceAlias)",
+            "ConvertTo-Json -Compress -InputObject @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Select-Object DestinationPrefix,InterfaceAlias,InterfaceIndex)",
         )?;
         if !output.status.success() {
-            bail!("cannot inspect Windows route table");
+            bail!(
+                "cannot inspect Windows route table: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        let values = match value {
-            serde_json::Value::Array(rows) => rows,
-            serde_json::Value::Null => vec![],
-            value => vec![value],
-        };
-        let mut table = BTreeSet::new();
-        for row in values {
-            if let (Some(prefix), Some(alias)) = (
-                row["DestinationPrefix"].as_str(),
-                row["InterfaceAlias"].as_str(),
-            ) && let Ok(cidr) = Cidr::parse(prefix)
-            {
-                table.insert((cidr, alias.to_owned()));
-            }
-        }
-        Ok(Some(table))
+        Ok(Some(parse_windows_route_table(&output.stdout)?))
     }
 }
 
@@ -437,10 +454,106 @@ pub fn physical_gateway(peer: Ipv4Addr) -> Result<Option<Ipv4Addr>> {
         );
         let output = crate::windows::powershell(&script)?;
         if !output.status.success() {
-            bail!("cannot inspect Windows VPN outer route");
+            bail!(
+                "cannot inspect Windows VPN outer route: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().parse().ok())
     }
+}
+
+/// Best-effort lookup of the system default IPv4 gateway so local TUN proxies
+/// (which intercept `physical_gateway(peer)` with a synthetic TUN address) do
+/// not hide the underlying physical router from exclusion.
+pub fn default_gateway() -> Option<Ipv4Addr> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("ip")
+            .args(["-4", "-j", "route", "show", "default"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        rows.as_array()?
+            .iter()
+            .find_map(|row| row["gateway"].as_str().and_then(|value| value.parse().ok()))
+            .filter(|ip: &Ipv4Addr| !ip.is_unspecified() && !ip.is_loopback())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/sbin/route")
+            .args(["-n", "get", "-inet", "default"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        text.lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("gateway:")
+                    .and_then(|v| v.trim().parse::<Ipv4Addr>().ok())
+            })
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = crate::windows::powershell(
+            "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 -ExpandProperty NextHop",
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_route_table(bytes: &[u8]) -> Result<BTreeSet<(Cidr, String)>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let values = match value {
+        serde_json::Value::Array(rows) => rows,
+        serde_json::Value::Null => vec![],
+        value => vec![value],
+    };
+    let mut table = BTreeSet::new();
+    for row in values {
+        let Some(prefix) = row["DestinationPrefix"].as_str() else {
+            continue;
+        };
+        // Prefer numeric InterfaceIndex so renamed adapters with spaces or
+        // localized aliases (e.g. "EasyConnectRust 2") match unambiguously.
+        let interface = row["InterfaceIndex"]
+            .as_u64()
+            .map(|index| index.to_string())
+            .or_else(|| {
+                row["InterfaceIndex"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                row["InterfaceAlias"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(interface) = interface
+            && let Ok(cidr) = Cidr::parse(prefix)
+        {
+            table.insert((cidr, interface));
+        }
+    }
+    Ok(table)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -511,6 +624,26 @@ mod tests {
                 .any(|(cidr, _)| cidr.contains(Ipv4Addr::LOCALHOST))
         );
         Ok(())
+    }
+    #[test]
+    fn parses_windows_routes_preferring_interface_index_over_alias() {
+        let rows = br#"[
+            {"DestinationPrefix":"10.0.0.0/8","InterfaceAlias":"EasyConnectRust 2","InterfaceIndex":17},
+            {"DestinationPrefix":"192.0.2.5/32","InterfaceAlias":"LegacyAlias"},
+            {"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Wi-Fi","InterfaceIndex":4}
+        ]"#;
+        let parsed = parse_windows_route_table(rows).unwrap();
+        assert!(parsed.contains(&(Cidr::parse("10.0.0.0/8").unwrap(), "17".into())));
+        assert!(parsed.contains(&(
+            Cidr::host("192.0.2.5".parse().unwrap()),
+            "LegacyAlias".into()
+        )));
+        assert_eq!(parsed.len(), 2);
+        let single =
+            br#"{"DestinationPrefix":"10.1.0.0/16","InterfaceAlias":"VPN","InterfaceIndex":9}"#;
+        let parsed_single = parse_windows_route_table(single).unwrap();
+        assert!(parsed_single.contains(&(Cidr::parse("10.1.0.0/16").unwrap(), "9".into())));
+        assert!(parse_windows_route_table(b"null").unwrap().is_empty());
     }
     #[test]
     fn parses_linux_routes_and_preserves_interface_ownership() {

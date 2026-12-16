@@ -6,7 +6,7 @@ const EVENT_PREFIX: &str = "EC_RESOURCE ";
 const CATALOG_BYTE_LIMIT: usize = 384 * 1024;
 const GROUP_BYTE_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceEntry {
     pub id: String,
     pub name: String,
@@ -16,13 +16,13 @@ pub struct ResourceEntry {
     pub resource_type: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceGroup {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceCatalog {
     pub entries: Vec<ResourceEntry>,
     pub groups: Vec<ResourceGroup>,

@@ -82,9 +82,13 @@ pub async fn self_test() -> Result<()> {
     let target: Ipv4Addr = "192.0.2.1".parse()?;
     let device = create_device(local, 1400)?;
     let interface = device.name()?;
+    #[cfg(target_os = "windows")]
+    let route_interface = device.if_index()?.to_string();
+    #[cfg(not(target_os = "windows"))]
+    let route_interface = interface.clone();
     let owner = routes::RouteManager::install(
         routes::SystemRoutes,
-        interface.clone(),
+        route_interface,
         BTreeSet::new(),
         vec![routes::Cidr::host(target)],
     )?;
@@ -154,6 +158,11 @@ pub async fn run(
     if let Some(gateway) = routes::physical_gateway(peer)? {
         excluded.insert(gateway);
     }
+    if let Some(gateway) = routes::default_gateway()
+        && !dns_servers.contains(&gateway)
+    {
+        excluded.insert(gateway);
+    }
     let (domains, cidrs) = published.effective_routes(&config)?;
     #[cfg(target_os = "linux")]
     let dns_servers = {
@@ -173,6 +182,9 @@ pub async fn run(
     let count = planned.len();
     #[cfg(target_os = "linux")]
     let shared_routes = planned.clone();
+    #[cfg(target_os = "windows")]
+    let interface_for_routes = device.if_index()?.to_string();
+    #[cfg(not(target_os = "windows"))]
     let interface_for_routes = interface.clone();
     let routes = tokio::task::spawn_blocking(move || {
         routes::RouteManager::install(
@@ -185,23 +197,35 @@ pub async fn run(
     .await??;
     let routes: routes::SharedRoutes = Arc::new(Mutex::new(Box::new(routes)));
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let dns_proxy = dns::DnsProxy::bind(
-        address,
-        dns_servers,
-        published.hosts,
-        policy,
-        routes.clone(),
-    )
-    .await?;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let dns_registration = if domains.is_empty() {
-        None
+    let (dns_proxy, dns_registration) = if domains.is_empty() {
+        (None, None)
     } else {
-        Some(dns::SplitDns::install(
-            &interface,
-            dns_proxy.port()?,
-            &domains.into_iter().collect::<Vec<_>>(),
-        )?)
+        let domain_list = domains.into_iter().collect::<Vec<_>>();
+        let setup = async {
+            let proxy = dns::DnsProxy::bind(
+                address,
+                dns_servers,
+                published.hosts,
+                policy,
+                routes.clone(),
+            )
+            .await?;
+            let registration =
+                dns::SplitDns::install(&interface, proxy.bind_ip()?, proxy.port()?, &domain_list)?;
+            Ok::<_, anyhow::Error>((proxy, registration))
+        }
+        .await;
+        match setup {
+            Ok((proxy, registration)) => (Some(proxy), Some(registration)),
+            #[cfg(target_os = "windows")]
+            Err(error) if count > 0 => {
+                eprintln!(
+                    "警告：Windows 域名分流 DNS 初始化失败（{error:#}）；已跳过域名分流，继续保留 {count} 条 IP 路由"
+                );
+                (None, None)
+            }
+            Err(error) => return Err(error),
+        }
     };
     // DNS registration and another VPN's teardown may rebuild the kernel routes.
     let check_routes = routes.clone();
@@ -267,7 +291,12 @@ pub async fn run(
         &mut failure,
     );
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let dns_service = dns_proxy.serve();
+    let dns_service = async {
+        match &dns_proxy {
+            Some(proxy) => proxy.serve().await,
+            None => std::future::pending().await,
+        }
+    };
     #[cfg(target_os = "linux")]
     let dns_service = std::future::pending::<Result<()>>();
     let outcome = tokio::select! {
@@ -304,22 +333,48 @@ pub async fn run(
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 async fn monitor_routes(routes: &routes::SharedRoutes) -> Result<()> {
-    let mut timer = tokio::time::interval(std::time::Duration::from_secs(3));
+    #[cfg(target_os = "windows")]
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+    #[cfg(not(target_os = "windows"))]
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+    const MAX_CONSECUTIVE_AUDIT_FAILURES: u32 = 5;
+
+    let mut timer = tokio::time::interval(INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut consecutive_failures = 0_u32;
     loop {
         timer.tick().await;
         let table = routes.clone();
-        let restored = tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             table
                 .lock()
                 .map_err(|_| anyhow::anyhow!("route lock poisoned"))?
                 .audit_and_repair()
         })
-        .await??;
-        if restored > 0 {
-            eprintln!(
-                "Restored {restored} missing TUN routes; another network service may have removed them"
-            );
+        .await?;
+        match outcome {
+            Ok(restored) => {
+                if consecutive_failures > 0 {
+                    eprintln!("TUN route audit recovered");
+                    consecutive_failures = 0;
+                }
+                if restored > 0 {
+                    eprintln!(
+                        "Restored {restored} missing TUN routes; another network service may have removed them"
+                    );
+                }
+            }
+            Err(error) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= MAX_CONSECUTIVE_AUDIT_FAILURES {
+                    return Err(error);
+                }
+                if consecutive_failures == 1 {
+                    eprintln!(
+                        "TUN route audit failed transiently ({error:#}); will retry before failing"
+                    );
+                }
+            }
         }
     }
 }
@@ -366,7 +421,12 @@ async fn relay(
                 if validate_ipv4_packet(packet,Some(address)).is_err() {continue;}
                 let destination=Ipv4Addr::new(packet[16],packet[17],packet[18],packet[19]);
                 if !routes.lock().map_err(|_|anyhow::anyhow!("route lock poisoned"))?.permits(destination) {continue;}
-                upload.send(Zeroizing::new(packet.to_vec())).await.context("VPN upload stopped")?;
+                match upload.try_send(Zeroizing::new(packet.to_vec())) {
+                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        bail!("VPN upload stopped");
+                    }
+                }
             },
             packet=incoming.recv()=>{
                 let packet=packet.context("VPN download stopped")?;
@@ -517,6 +577,57 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn full_upload_queue_does_not_block_inbound_packets_or_failures() {
+        let local = "10.1.2.3".parse().unwrap();
+        let remote = "10.2.0.1".parse().unwrap();
+        let table = routes::RouteManager::install(
+            NoSystemChanges,
+            "test".into(),
+            BTreeSet::new(),
+            vec![routes::Cidr::parse("10.2.0.0/16").unwrap()],
+        )
+        .unwrap();
+        let routes: routes::SharedRoutes = Arc::new(Mutex::new(Box::new(table)));
+        let (os_send, os_out) = mpsc::channel(8);
+        let (os_in, mut os_recv) = mpsc::channel(4);
+        let device = Device {
+            outbound: tokio::sync::Mutex::new(os_out),
+            inbound: os_in,
+        };
+        // Keep the receiver alive without draining it so the upload queue stays full.
+        let (upload, _stalled_tunnel_recv) = mpsc::channel(1);
+        let (tunnel_send, mut incoming) = mpsc::channel(4);
+        let (stop, mut failure) = mpsc::unbounded_channel();
+        let pump = relay(
+            &device,
+            local,
+            &routes,
+            &upload,
+            &mut incoming,
+            &mut failure,
+        );
+        let scenario = async {
+            let request = icmp(local, remote, 8);
+            os_send.send(request.clone()).await.unwrap();
+            os_send.send(request.clone()).await.unwrap();
+            os_send.send(request).await.unwrap();
+            let reply = icmp(remote, local, 0);
+            tunnel_send
+                .send(Zeroizing::new(reply.clone()))
+                .await
+                .unwrap();
+            assert_eq!(os_recv.recv().await.unwrap(), reply);
+            stop.send(anyhow::anyhow!("test shutdown")).unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (result, ()) = tokio::join!(pump, scenario);
+            assert!(result.is_err());
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -559,7 +670,15 @@ fn create_device(address: Ipv4Addr, mtu: usize) -> Result<tun_rs::AsyncDevice> {
             b.wintun_file(dll.to_string_lossy().into_owned());
         })
     };
-    Ok(builder.build_async()?)
+    let device = builder.build_async()?;
+    #[cfg(target_os = "windows")]
+    {
+        // Best-effort low interface metric so VPN resource routes win over
+        // physical or virtual adapters with equal prefix length. Ignore errors
+        // on IPv6-disabled hosts where tun-rs's AF_INET6 metric update fails.
+        let _ = device.set_metric(5);
+    }
+    Ok(device)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

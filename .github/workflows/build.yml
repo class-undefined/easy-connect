@@ -79,6 +79,8 @@ jobs:
           cargo test --locked -p ec-compat --lib special_tls11::tests --target ${{ matrix.target }}
           cargo test --locked -p ec-compat --lib session_renewal --target ${{ matrix.target }}
           cargo test --locked -p ec-compat --lib engine::session::renewal_tests --target ${{ matrix.target }}
+          cargo test --locked -p ec-compat --lib auth::tests --target ${{ matrix.target }}
+          cargo test --locked -p ec-compat --lib engine::session::auth_flow_tests --target ${{ matrix.target }}
       - name: Test macOS update transaction without elevation
         if: matrix.os == 'macos'
         run: python3 scripts/test-macos-update.py

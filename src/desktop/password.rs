@@ -7,6 +7,50 @@ struct PasswordView {
     new: Entity<InputState>,
     confirm: Entity<InputState>,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+impl PasswordView {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old = Zeroizing::new(self.old.read(cx).value().to_string());
+        let new = Zeroizing::new(self.new.read(cx).value().to_string());
+        if new.as_str() != self.confirm.read(cx).value().as_ref() {
+            self.error = Some("两次输入的新密码不一致".into());
+            cx.notify();
+            return;
+        }
+        if old.is_empty() || new.is_empty() {
+            self.error = Some("请填写当前密码和新密码".into());
+            cx.notify();
+            return;
+        }
+        let _ = self.parent.update(cx, |parent, cx| {
+            let preferences = parent.preferences(cx);
+            let live = parent.controller.live.clone();
+            parent.controller.action(move || {
+                if service::request(Request::Status).ok().is_some_and(|s| {
+                    matches!(
+                        s.phase,
+                        Phase::Connected | Phase::Connecting | Phase::Stopping
+                    )
+                }) {
+                    bail!("请先断开连接，再修改密码");
+                }
+                let pin = certificates::resolve(&preferences.gateway)?;
+                let config = crate::cli::profile(&preferences.gateway, Some(&pin))?;
+                ec_compat::password::change_password(&config, &preferences.username, &old, &new)?;
+                let saved = save(&preferences, &new);
+                if let Ok(mut state) = live.lock() {
+                    state.replacement_password = Some(new);
+                }
+                saved.context("密码已修改，但本地保存失败；请用新密码连接")?;
+                Ok(())
+            });
+        });
+        self.error = None;
+        self.new.update(cx, |s, cx| s.set_value("", window, cx));
+        self.confirm.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
 }
 impl Render for PasswordView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -26,54 +70,8 @@ impl Render for PasswordView {
                 s.child(div().text_size(px(12.)).text_color(rgb(0xe1ad68)).child(e))
             })
             .child(
-                button("submit-password", "修改密码", true).on_click(cx.listener(
-                    |view, _, window, cx| {
-                        let old = Zeroizing::new(view.old.read(cx).value().to_string());
-                        let new = Zeroizing::new(view.new.read(cx).value().to_string());
-                        if new.as_str() != view.confirm.read(cx).value().as_ref() {
-                            view.error = Some("两次输入的新密码不一致".into());
-                            cx.notify();
-                            return;
-                        }
-                        if old.is_empty() || new.is_empty() {
-                            view.error = Some("请填写当前密码和新密码".into());
-                            cx.notify();
-                            return;
-                        }
-                        let _ = view.parent.update(cx, |parent, cx| {
-                            let preferences = parent.preferences(cx);
-                            let live = parent.controller.live.clone();
-                            parent.controller.action(move || {
-                                if service::request(Request::Status).ok().is_some_and(|s| {
-                                    matches!(
-                                        s.phase,
-                                        Phase::Connected | Phase::Connecting | Phase::Stopping
-                                    )
-                                }) {
-                                    bail!("请先断开连接，再修改密码");
-                                }
-                                let pin = certificates::resolve(&preferences.gateway)?;
-                                let config = crate::cli::profile(&preferences.gateway, Some(&pin))?;
-                                ec_compat::password::change_password(
-                                    &config,
-                                    &preferences.username,
-                                    &old,
-                                    &new,
-                                )?;
-                                let saved = save(&preferences, &new);
-                                if let Ok(mut state) = live.lock() {
-                                    state.replacement_password = Some(new);
-                                }
-                                saved.context("密码已修改，但本地保存失败；请用新密码连接")?;
-                                Ok(())
-                            });
-                        });
-                        view.error = None;
-                        view.new.update(cx, |s, cx| s.set_value("", window, cx));
-                        view.confirm.update(cx, |s, cx| s.set_value("", window, cx));
-                        cx.notify();
-                    },
-                )),
+                button("submit-password", "修改密码", true)
+                    .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
             )
     }
 }
@@ -114,13 +112,25 @@ impl Desktop {
                 });
                 let new = cx.new(|cx| InputState::new(window, cx).masked(true));
                 let confirm = cx.new(|cx| InputState::new(window, cx).masked(true));
-                let view = cx.new(|_| PasswordView {
-                    parent,
-                    live,
-                    old,
-                    new,
-                    confirm,
-                    error: None,
+                let view = cx.new(|cx| {
+                    let sub = cx.subscribe_in(
+                        &confirm,
+                        window,
+                        |view: &mut PasswordView, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                view.submit(window, cx);
+                            }
+                        },
+                    );
+                    PasswordView {
+                        parent,
+                        live,
+                        old,
+                        new,
+                        confirm,
+                        error: None,
+                        _subscriptions: vec![sub],
+                    }
                 });
                 cx.new(|cx| Root::new(view, window, cx))
             },

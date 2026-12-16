@@ -153,8 +153,11 @@ fn gateway_request_attempts(method: &reqwest::Method, has_form: bool) -> usize {
 
 pub struct GatewaySession {
     base_url: String,
+    origin_url: Url,
     user_agent: String,
     client: Client,
+    jar: Arc<reqwest::cookie::Jar>,
+    twfid: Arc<Mutex<Zeroizing<String>>>,
     cookie_stats: Arc<Mutex<CookieStats>>,
 }
 
@@ -181,6 +184,7 @@ impl GatewaySession {
         {
             return Err(Error("gateway user agent has an invalid shape".into()));
         }
+        let jar = Arc::new(reqwest::cookie::Jar::default());
         let client = Client::builder()
             .use_preconfigured_tls(crate::trust::tls_config(pin)?)
             .timeout(Duration::from_secs(timeout))
@@ -190,15 +194,64 @@ impl GatewaySession {
             // A VPN bootstrap must not recursively inherit HTTPS_PROXY. This
             // does not bypass a packet-tunnel/default route such as a TUN VPN.
             .no_proxy()
-            .cookie_store(true)
+            .cookie_provider(jar.clone())
             .build()
             .map_err(|error| Error(format!("cannot build HTTPS session: {error}")))?;
         Ok(Self {
             base_url,
+            origin_url: parsed,
             user_agent,
             client,
+            jar,
+            twfid: Arc::new(Mutex::new(Zeroizing::new(String::new()))),
             cookie_stats: Arc::new(Mutex::new(CookieStats::default())),
         })
+    }
+
+    /// Synchronize an XML-delivered `TwfID` into the HTTPS cookie jar so
+    /// subsequent CAPTCHA / secondary-auth requests carry `Cookie: TWFID=...`
+    /// even on gateways that omit `Set-Cookie`.
+    pub(crate) fn set_twfid(&self, twfid: &str) {
+        let trimmed = twfid.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"'))
+        {
+            return;
+        }
+        let cookie = Zeroizing::new(format!("TWFID={trimmed}; Path=/; Secure"));
+        self.jar.add_cookie_str(&cookie, &self.origin_url);
+        if let Ok(mut guard) = self.twfid.lock() {
+            *guard = Zeroizing::new(trimmed.to_owned());
+        }
+    }
+
+    pub(crate) fn twfid(&self) -> Option<Zeroizing<String>> {
+        self.twfid
+            .lock()
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(|value| Zeroizing::new(value.as_str().to_owned()))
+    }
+
+    pub(crate) fn fetch_binary(
+        &self,
+        stage: &'static str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let (body, headers, _) = self.request_with_options(
+            stage,
+            path,
+            reqwest::Method::GET,
+            None,
+            None,
+            "image/*,*/*;q=0.1",
+            max_bytes,
+        )?;
+        Ok((body, headers.get("content-type").cloned()))
     }
 
     pub fn request(
@@ -230,6 +283,28 @@ impl GatewaySession {
         form: Option<&BTreeMap<String, String>>,
         timeout: Option<Duration>,
     ) -> Result<(Vec<u8>, BTreeMap<String, String>, u16)> {
+        self.request_with_options(
+            stage,
+            path,
+            method,
+            form,
+            timeout,
+            "application/xml,text/xml,*/*;q=0.1",
+            MAX_XML_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_with_options(
+        &self,
+        stage: &'static str,
+        path: &str,
+        method: reqwest::Method,
+        form: Option<&BTreeMap<String, String>>,
+        timeout: Option<Duration>,
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, BTreeMap<String, String>, u16)> {
         let url = endpoint_url(&self.base_url, path)?;
         let attempts = if timeout.is_some() {
             1
@@ -242,7 +317,7 @@ impl GatewaySession {
                 .client
                 .request(method.clone(), &url)
                 .header(USER_AGENT, &self.user_agent)
-                .header(ACCEPT, "application/xml,text/xml,*/*;q=0.1");
+                .header(ACCEPT, accept);
             if let Some(timeout) = timeout {
                 request = request.timeout(timeout);
             }
@@ -336,10 +411,10 @@ impl GatewaySession {
         let mut body = Vec::new();
         response
             .by_ref()
-            .take((MAX_XML_BYTES + 1) as u64)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut body)
             .map_err(|_| Error(format!("gateway {stage} response read failed")))?;
-        if body.len() > MAX_XML_BYTES {
+        if body.len() > max_bytes {
             return Err(Error(format!(
                 "gateway {stage} response exceeds the size limit"
             )));

@@ -1,15 +1,16 @@
 //! GPUI desktop shell. Secrets remain in the OS vault and privileged broker input.
-use crate::service::{self, Phase, Request, Status};
+use crate::service::{self, AuthChallengeInfo, Phase, Request, Status};
 use anyhow::{Context as _, Result, bail};
+use ec_compat::auth::{AuthChallengeKind, CaptchaImageFormat, decode_base64};
 use gpui::{
-    AnyWindowHandle, Application, Bounds, Context, Div, Entity, FontWeight, IntoElement, Render,
-    Stateful, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size,
+    AnyWindowHandle, Application, Bounds, ClipboardItem, Context, Div, Entity, FontWeight, Image,
+    ImageFormat, IntoElement, ObjectFit, Render, Stateful, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_component::{
     Disableable, Root, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     text::{TextView, TextViewStyle},
 };
 use serde::{Deserialize, Serialize};
@@ -275,6 +276,13 @@ struct Desktop {
     gateway: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
+    password_visible: bool,
+    challenge_input: Entity<InputState>,
+    active_challenge_id: Option<u64>,
+    challenge_image: Option<Arc<Image>>,
+    challenge_error: Option<String>,
+    copied_host: Option<(String, Instant)>,
+    _subscriptions: Vec<Subscription>,
     remember: bool,
     auto_login: bool,
     auto_update: bool,
@@ -296,6 +304,10 @@ struct Desktop {
     updates_item: MenuItem,
     controller: Controller,
     last_phase: Option<Phase>,
+    last_live_revision: u64,
+    last_update_label: String,
+    last_tray_state: Option<(bool, &'static str, bool)>,
+    last_log_fingerprint: (u64, usize),
     tray: TrayIcon,
     show: MenuItem,
     disconnect: MenuItem,
@@ -350,6 +362,43 @@ impl Desktop {
                 .placeholder("VPN 密码")
                 .masked(true)
         });
+        let challenge_input = cx.new(|cx| InputState::new(window, cx).placeholder("请输入验证码"));
+        let gateway_sub = cx.subscribe_in(
+            &gateway,
+            window,
+            |view: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.try_submit_connect(window, cx);
+                }
+            },
+        );
+        let username_sub = cx.subscribe_in(
+            &username,
+            window,
+            |view: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.try_submit_connect(window, cx);
+                }
+            },
+        );
+        let password_sub = cx.subscribe_in(
+            &password,
+            window,
+            |view: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.try_submit_connect(window, cx);
+                }
+            },
+        );
+        let challenge_sub = cx.subscribe_in(
+            &challenge_input,
+            window,
+            |view: &mut Self, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.submit_challenge(window, cx);
+                }
+            },
+        );
         gateway.update(cx, |s, cx| {
             s.set_value(preferences.gateway.clone(), window, cx)
         });
@@ -409,6 +458,13 @@ impl Desktop {
             gateway,
             username,
             password,
+            password_visible: false,
+            challenge_input,
+            active_challenge_id: None,
+            challenge_image: None,
+            challenge_error: None,
+            copied_host: None,
+            _subscriptions: vec![gateway_sub, username_sub, password_sub, challenge_sub],
             remember: preferences.remember,
             auto_login: preferences.auto_login
                 && preferences.remember
@@ -434,6 +490,10 @@ impl Desktop {
             updates_item,
             controller,
             last_phase: None,
+            last_live_revision: u64::MAX,
+            last_update_label: String::new(),
+            last_tray_state: None,
+            last_log_fingerprint: (0, 0),
             tray,
             show,
             disconnect,
@@ -443,7 +503,7 @@ impl Desktop {
         view.poll = Some(cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(100))
                     .await;
                 if view
                     .upgrade()
@@ -451,8 +511,9 @@ impl Desktop {
                     .and_then(|view| {
                         window_handle.update(cx, |_, window, cx| {
                             view.update(cx, |view, cx| {
-                                view.tick(window, cx);
-                                cx.notify();
+                                if view.tick(window, cx) {
+                                    cx.notify();
+                                }
                             });
                         })
                     })
@@ -467,7 +528,14 @@ impl Desktop {
         }
         Ok(view)
     }
-    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut dirty = false;
+        if let Some((_, copied_at)) = &self.copied_host
+            && copied_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.copied_host = None;
+            dirty = true;
+        }
         let outcome = self
             .tailscale_outcome
             .lock()
@@ -483,6 +551,8 @@ impl Desktop {
                 self.tailscale_routes_before = before;
                 self.tailscale_summary = summary;
                 self.startup_pending = false;
+                self.last_live_revision = u64::MAX;
+                dirty = true;
                 if enabled {
                     self.auto_login = false;
                     self.controller = Controller::for_tailscale();
@@ -498,7 +568,10 @@ impl Desktop {
                     }
                 }
             }
-            Some(TailOutcome::Checked(summary)) => self.tailscale_summary = Some(summary),
+            Some(TailOutcome::Checked(summary)) => {
+                self.tailscale_summary = Some(summary);
+                dirty = true;
+            }
             None => {}
         }
 
@@ -509,6 +582,7 @@ impl Desktop {
             .ok()
             .and_then(|mut s| s.replacement_password.take());
         if let Some(secret) = changed {
+            dirty = true;
             self.password
                 .update(cx, |s, cx| s.set_value(secret.to_string(), window, cx));
             if let Some(handle) = self.password_window.take() {
@@ -518,6 +592,7 @@ impl Desktop {
 
         if updates::install_if_ready(&self.updates, &self.controller) {
             self.startup_pending = false;
+            dirty = true;
         }
         if self
             .controller
@@ -527,11 +602,17 @@ impl Desktop {
             .is_some_and(|s| s.quit_ready)
         {
             cx.quit();
-            return;
+            return false;
         }
         if self.auto_update && self.last_update.elapsed() >= Duration::from_secs(12 * 60 * 60) {
             updates::check(self.updates.clone());
             self.last_update = Instant::now();
+            dirty = true;
+        }
+        let update_label = self.updates.lock().map(|s| s.label()).unwrap_or_default();
+        if update_label != self.last_update_label {
+            self.last_update_label = update_label;
+            dirty = true;
         }
         if self.startup_pending {
             let status = self.controller.live.lock().ok().and_then(|s| {
@@ -541,6 +622,7 @@ impl Desktop {
             });
             if let Some(status) = status {
                 self.startup_pending = false;
+                dirty = true;
                 if self.auto_login
                     && self.remember
                     && status.phase == Phase::Disconnected
@@ -552,12 +634,65 @@ impl Desktop {
                 }
             }
         }
-        let (phase, can_disconnect, reconnecting) = self
+        let (
+            live_revision,
+            phase,
+            can_disconnect,
+            reconnecting,
+            waiting_challenge,
+            active_challenge,
+            log_fingerprint,
+        ) = self
             .controller
             .live
             .lock()
-            .map(|s| (s.phase(), s.can_disconnect(), s.reconnecting()))
+            .map(|s| {
+                let challenge = s
+                    .status
+                    .as_ref()
+                    .filter(|_| s.phase() == Some(Phase::Connecting))
+                    .and_then(|st| st.auth_challenge.clone());
+                let logs = s
+                    .status
+                    .as_ref()
+                    .map(|st| (st.log_seq, st.log_total))
+                    .unwrap_or((0, 0));
+                (
+                    s.revision,
+                    s.phase(),
+                    s.can_disconnect(),
+                    s.reconnecting(),
+                    s.waiting_challenge(),
+                    challenge,
+                    logs,
+                )
+            })
             .unwrap_or_default();
+        if live_revision != self.last_live_revision {
+            self.last_live_revision = live_revision;
+            dirty = true;
+        }
+        if let Some(challenge) = active_challenge {
+            if self.active_challenge_id != Some(challenge.id) {
+                self.active_challenge_id = Some(challenge.id);
+                self.challenge_image = gpui_image_from_challenge(&challenge);
+                self.challenge_error = None;
+                self.challenge_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                dirty = true;
+                cx.activate(true);
+                #[cfg(target_os = "windows")]
+                show_window(window, true);
+                window.activate_window();
+            }
+        } else if self.active_challenge_id.is_some() {
+            self.active_challenge_id = None;
+            self.challenge_image = None;
+            self.challenge_error = None;
+            self.challenge_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            dirty = true;
+        }
         if let Some(phase) = phase {
             let connected = phase == Phase::Connected && self.last_phase != Some(Phase::Connected);
             self.last_phase = Some(phase);
@@ -572,24 +707,32 @@ impl Desktop {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for command in commands {
+            dirty = true;
             self.menu_command(command, window, cx);
         }
-        if let Some(handle) = self.password_window {
+        if dirty && let Some(handle) = self.password_window {
             let _ = handle.update(cx, |_, window, _| window.refresh());
         }
-        if let Some(logs) = self.log_window {
-            let _ = logs.update(cx, |_, _, cx| cx.refresh_windows());
+        if log_fingerprint != self.last_log_fingerprint {
+            self.last_log_fingerprint = log_fingerprint;
+            if let Some(logs) = self.log_window {
+                let _ = logs.update(cx, |_, window, _| window.refresh());
+            }
         }
 
-        let _ = self.tray.set_icon(Some(
-            tray_icon(phase == Some(Phase::Connected))
-                .unwrap_or_else(|_| self.tray_icon_fallback()),
-        ));
-        let _ = self.tray.set_tooltip(Some(format!(
-            "EasyConnect · {}",
-            phase_style(phase, reconnecting).0
-        )));
-        self.disconnect.set_enabled(can_disconnect);
+        let connected_icon = phase == Some(Phase::Connected);
+        let tooltip_label = phase_style(phase, reconnecting, waiting_challenge).0;
+        let tray_state = (connected_icon, tooltip_label, can_disconnect);
+        if self.last_tray_state != Some(tray_state) {
+            self.last_tray_state = Some(tray_state);
+            let _ = self.tray.set_icon(Some(
+                tray_icon(connected_icon).unwrap_or_else(|_| self.tray_icon_fallback()),
+            ));
+            let _ = self
+                .tray
+                .set_tooltip(Some(format!("EasyConnect · {tooltip_label}")));
+            self.disconnect.set_enabled(can_disconnect);
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let command = if event.id == *self.show.id() {
                 Some(MenuCommand::Show)
@@ -607,12 +750,62 @@ impl Desktop {
                 None
             };
             if let Some(command) = command {
+                dirty = true;
                 self.menu_command(command, window, cx);
             }
         }
+        dirty
     }
     fn tray_icon_fallback(&self) -> tray_icon::Icon {
         tray_icon(false).expect("static tray icon dimensions are valid")
+    }
+    fn submit_challenge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_challenge_id else {
+            return;
+        };
+        let raw = Zeroizing::new(self.challenge_input.read(cx).value().to_string());
+        let trimmed = Zeroizing::new(raw.trim().to_owned());
+        if trimmed.is_empty() {
+            self.challenge_error = Some("请输入验证码".into());
+            cx.notify();
+            return;
+        }
+        if self.controller.submit_challenge(id, trimmed) {
+            self.challenge_error = None;
+            self.challenge_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+    fn refresh_challenge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_challenge_id else {
+            return;
+        };
+        if self.controller.refresh_challenge(id) {
+            self.challenge_error = None;
+            self.challenge_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+    fn try_submit_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_connect = self.controller.live.lock().is_ok_and(|s| s.can_connect());
+        if can_connect && self.active_challenge_id.is_none() {
+            self.startup_pending = false;
+            self.connect(window, cx);
+        }
+    }
+    fn toggle_password_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.password_visible = !self.password_visible;
+        let masked = !self.password_visible;
+        self.password
+            .update(cx, |state, cx| state.set_masked(masked, window, cx));
+        cx.notify();
+    }
+    fn copy_resource_host(&mut self, host: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(host.clone()));
+        self.copied_host = Some((host, Instant::now()));
+        cx.notify();
     }
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tailscale_client {
@@ -631,18 +824,46 @@ impl Desktop {
             cert_sha256: String::new(),
         };
         let password = Zeroizing::new(self.password.read(cx).value().to_string());
-        let accepted = self.controller.connect(move || {
+        let accepted = self.controller.connect_cancellable(move |cancelled| {
+            use std::sync::atomic::Ordering;
             crate::cli::validate_gateway(&preferences.gateway)?;
             if preferences.username.is_empty() || password.is_empty() {
                 bail!("请填写 VPN 账号与密码");
             }
-            let pin = certificates::resolve(&preferences.gateway)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // Resolve first-use TLS certificate on a helper thread so clicking
+            // Cancel aborts promptly instead of waiting for a slow TCP handshake.
+            let gateway_for_cert = preferences.gateway.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(certificates::resolve(&gateway_for_cert));
+            });
+            let pin = loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(result) => break result?,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        bail!("证书校验线程异常终止");
+                    }
+                }
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let status = service::request(Request::Connect {
                 gateway: preferences.gateway.clone(),
                 username: preferences.username.clone(),
                 password: password.to_string(),
                 cert_sha256: Some(pin),
             })?;
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
             save(&preferences, &password)?;
             if status.phase == Phase::Failed {
                 bail!("连接失败，请查看事件日志");
@@ -901,6 +1122,7 @@ impl Desktop {
             return;
         }
         let live = self.controller.live.clone();
+        let native = !self.tailscale_client;
         let bounds = Bounds::centered(None, size(px(700.), px(420.)), cx);
         match cx.open_window(
             WindowOptions {
@@ -913,7 +1135,7 @@ impl Desktop {
                 ..Default::default()
             },
             |window, cx| {
-                let logs = cx.new(|_| LogView { live });
+                let logs = cx.new(|cx| LogView::new(live, native, cx));
                 cx.new(|cx| Root::new(logs, window, cx))
             },
         ) {
@@ -927,9 +1149,30 @@ impl Desktop {
     }
 }
 
-fn phase_style(phase: Option<Phase>, reconnecting: bool) -> (&'static str, u32) {
+fn gpui_image_from_challenge(challenge: &AuthChallengeInfo) -> Option<Arc<Image>> {
+    let encoded = challenge.image_base64.as_deref()?;
+    let bytes = decode_base64(encoded).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let format = match challenge.image_format? {
+        CaptchaImageFormat::Png => ImageFormat::Png,
+        CaptchaImageFormat::Jpeg => ImageFormat::Jpeg,
+        CaptchaImageFormat::Gif => ImageFormat::Gif,
+        CaptchaImageFormat::Bmp => ImageFormat::Bmp,
+        CaptchaImageFormat::Webp => ImageFormat::Webp,
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+fn phase_style(
+    phase: Option<Phase>,
+    reconnecting: bool,
+    waiting_challenge: bool,
+) -> (&'static str, u32) {
     match phase {
         Some(Phase::Connected) => ("已连接", 0x72cfa7),
+        Some(Phase::Connecting) if waiting_challenge => ("等待验证", 0x6bc9f3),
         Some(Phase::Connecting) if reconnecting => ("正在重连", 0xe1ad68),
         Some(Phase::Connecting) => ("连接中", 0xe1ad68),
         Some(Phase::Stopping) => ("正在断开", 0xe1ad68),
@@ -958,17 +1201,193 @@ fn toggle(id: &'static str, text: &'static str, checked: bool) -> Stateful<Div> 
         )
         .child(text)
 }
+const LOG_PAGE_SIZE: usize = 50;
+const LOG_RESYNC_MAX: usize = 200;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LogLoadMode {
+    Reset,
+    PrependDelta,
+    AppendOlder,
+}
+
+struct LogPageState {
+    entries: Vec<String>,
+    total: usize,
+    synced_seq: u64,
+}
+
+impl LogPageState {
+    fn apply(&mut self, mode: LogLoadMode, page: Vec<String>, total: usize, seq: u64) {
+        match mode {
+            LogLoadMode::Reset => {
+                self.entries = page;
+            }
+            LogLoadMode::PrependDelta => {
+                let mut combined = page;
+                combined.append(&mut self.entries);
+                combined.truncate(total);
+                self.entries = combined;
+            }
+            LogLoadMode::AppendOlder => {
+                self.entries.extend(page);
+                self.entries.truncate(total);
+            }
+        }
+        self.total = total.max(self.entries.len());
+        self.synced_seq = seq;
+    }
+}
+
 struct LogView {
     live: Arc<Mutex<Live>>,
+    native: bool,
+    state: LogPageState,
+    rendered_html: gpui::SharedString,
+    loading: bool,
+    error: Option<String>,
+    copied_at: Option<Instant>,
 }
+
+impl LogView {
+    fn new(live: Arc<Mutex<Live>>, native: bool, cx: &mut Context<Self>) -> Self {
+        let mut view = Self {
+            live,
+            native,
+            state: LogPageState {
+                entries: Vec::new(),
+                total: 0,
+                synced_seq: 0,
+            },
+            rendered_html: log_html_entries(&[]).into(),
+            loading: false,
+            error: None,
+            copied_at: None,
+        };
+        if native {
+            view.fetch_page(LogLoadMode::Reset, 0, LOG_PAGE_SIZE, cx);
+        }
+        view
+    }
+
+    fn fetch_page(
+        &mut self,
+        mode: LogLoadMode,
+        offset: usize,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native || self.loading {
+            return;
+        }
+        self.loading = true;
+        self.error = None;
+        let expected_seq = self.state.synced_seq;
+        let expected_total = self.state.total;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { service::request(Request::Logs { offset, limit }) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.loading = false;
+                match result {
+                    Ok(status) => {
+                        let page: Vec<String> = status.logs.into_iter().collect();
+                        match mode {
+                            LogLoadMode::AppendOlder if status.log_seq != expected_seq => {
+                                // New logs arrived while loading an older page; re-sync from
+                                // latest so offsets cannot duplicate or skip entries.
+                                view.fetch_page(
+                                    LogLoadMode::Reset,
+                                    0,
+                                    view.state
+                                        .entries
+                                        .len()
+                                        .clamp(LOG_PAGE_SIZE, LOG_RESYNC_MAX),
+                                    cx,
+                                );
+                                return;
+                            }
+                            LogLoadMode::PrependDelta
+                                if status.log_seq != expected_seq.wrapping_add(limit as u64)
+                                    || page.len() != limit
+                                    || status.log_total < expected_total =>
+                            {
+                                // Additional logs arrived or the session log buffer reset while
+                                // fetching the delta; reload the latest page cleanly.
+                                view.fetch_page(
+                                    LogLoadMode::Reset,
+                                    0,
+                                    view.state
+                                        .entries
+                                        .len()
+                                        .clamp(LOG_PAGE_SIZE, LOG_RESYNC_MAX),
+                                    cx,
+                                );
+                                return;
+                            }
+                            _ => {}
+                        }
+                        view.state
+                            .apply(mode, page, status.log_total, status.log_seq);
+                        view.rendered_html = log_html_entries(&view.state.entries).into();
+                        view.error = None;
+                    }
+                    Err(error) => {
+                        view.error = Some(format!("加载事件日志失败：{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_from_live(&mut self, cx: &mut Context<Self>) {
+        if !self.native || self.loading || self.error.is_some() {
+            return;
+        }
+        let Some((live_seq, live_total)) = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|s| s.status.as_ref().map(|st| (st.log_seq, st.log_total)))
+        else {
+            return;
+        };
+        if live_seq == self.state.synced_seq && live_total == self.state.total {
+            return;
+        }
+        if live_total == 0 {
+            self.state.entries.clear();
+            self.state.total = 0;
+            self.state.synced_seq = live_seq;
+            self.rendered_html = log_html_entries(&[]).into();
+            return;
+        }
+        if live_seq > self.state.synced_seq
+            && live_total >= self.state.total
+            && !self.state.entries.is_empty()
+            && let Ok(delta) = usize::try_from(live_seq - self.state.synced_seq)
+            && delta > 0
+            && delta <= LOG_PAGE_SIZE
+        {
+            self.fetch_page(LogLoadMode::PrependDelta, 0, delta, cx);
+        } else {
+            self.fetch_page(LogLoadMode::Reset, 0, LOG_PAGE_SIZE, cx);
+        }
+    }
+}
+
 // One text view allows selection across log lines. Escape all content so a
 // gateway message can never become a link, image, or formatting instruction.
-fn log_html(logs: &std::collections::VecDeque<String>) -> String {
-    if logs.is_empty() {
+fn log_html_entries(entries: &[String]) -> String {
+    if entries.is_empty() {
         return "<p>暂无日志</p>".into();
     }
     let mut html = String::new();
-    for line in logs {
+    for line in entries {
         html.push_str("<p>");
         for ch in line.chars() {
             match ch {
@@ -983,14 +1402,35 @@ fn log_html(logs: &std::collections::VecDeque<String>) -> String {
     }
     html
 }
+
 impl Render for LogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let logs = self
-            .live
-            .lock()
-            .ok()
-            .and_then(|s| s.status.as_ref().map(|s| s.logs.clone()))
-            .unwrap_or_default();
+        self.sync_from_live(cx);
+        let copied = self
+            .copied_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let loaded = self.state.entries.len();
+        let total = self.state.total;
+        let remaining = total.saturating_sub(loaded);
+        let has_more = remaining > 0;
+        let chrome_height = px(60.)
+            + if self.error.is_some() {
+                px(38.)
+            } else {
+                px(0.)
+            }
+            + if has_more { px(38.) } else { px(0.) };
+        let summary = if total == 0 {
+            if self.loading {
+                "正在加载日志…".into()
+            } else {
+                "共 0 条事件 · 最新在前".into()
+            }
+        } else if loaded < total {
+            format!("已加载 {loaded} / 共 {total} 条 · 最新在前")
+        } else {
+            format!("共 {total} 条事件 · 最新在前")
+        };
         div()
             .id("event-log")
             .size_full()
@@ -999,20 +1439,143 @@ impl Render for LogView {
             .bg(rgb(0x10161e))
             .text_color(rgb(0xdce6ee))
             .p(px(12.))
+            .gap(px(8.))
             .overflow_hidden()
-            .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
-            .text_size(px(12.))
             .child(
-                // The nested virtual list needs a definite viewport height;
-                // percentage heights can expand with the log instead of scrolling.
-                TextView::html("log-text", log_html(&logs), window, cx)
-                    .scrollable(true)
-                    .selectable(true)
-                    .style(TextViewStyle::default().paragraph_gap(gpui::rems(0.3)))
-                    .w_full()
-                    .h((window.viewport_size().height - px(24.)).max(px(0.)))
-                    .min_h_0(),
+                div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0x91a2b4))
+                            .child(summary),
+                    )
+                    .child(
+                        button(
+                            "copy-all-logs",
+                            if copied {
+                                "已复制"
+                            } else if has_more {
+                                "复制已加载"
+                            } else {
+                                "复制全部"
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.state.entries.is_empty() {
+                                return;
+                            }
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                view.state.entries.join("\n"),
+                            ));
+                            view.copied_at = Some(Instant::now());
+                            cx.spawn(async move |view, cx| {
+                                cx.background_executor().timer(Duration::from_secs(2)).await;
+                                let _ = view.update(cx, |view, cx| {
+                                    if view
+                                        .copied_at
+                                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                                    {
+                                        view.copied_at = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        })),
+                    ),
             )
+            .when_some(self.error.clone(), |s, message| {
+                s.child(
+                    div()
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xe1ad68))
+                                .child(message),
+                        )
+                        .child(button("retry-logs", "重试", false).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.fetch_page(
+                                    LogLoadMode::Reset,
+                                    0,
+                                    view.state
+                                        .entries
+                                        .len()
+                                        .clamp(LOG_PAGE_SIZE, LOG_RESYNC_MAX),
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                        ))),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                    .text_size(px(12.))
+                    .child(
+                        // The nested virtual list needs a definite viewport height;
+                        // percentage heights can expand with the log instead of scrolling.
+                        TextView::html("log-text", self.rendered_html.clone(), window, cx)
+                            .scrollable(true)
+                            .selectable(true)
+                            .style(TextViewStyle::default().paragraph_gap(gpui::rems(0.3)))
+                            .w_full()
+                            .h((window.viewport_size().height - chrome_height).max(px(0.)))
+                            .min_h_0(),
+                    ),
+            )
+            .when(has_more, |s| {
+                let next_batch = remaining.min(LOG_PAGE_SIZE);
+                let loading = self.loading;
+                s.child(
+                    div()
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Button::new("load-more-logs")
+                                .label(if loading {
+                                    "正在加载更早日志…".into()
+                                } else {
+                                    format!("加载更早 {next_batch} 条（剩余 {remaining} 条）")
+                                })
+                                .small()
+                                .rounded_none()
+                                .disabled(loading)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let offset = view.state.entries.len();
+                                    view.fetch_page(
+                                        LogLoadMode::AppendOlder,
+                                        offset,
+                                        LOG_PAGE_SIZE,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
     }
 }
 impl Render for Desktop {
@@ -1043,8 +1606,22 @@ impl Render for Desktop {
         let loading =
             live.as_ref().is_some_and(|s| s.loading()) && phase != Some(Phase::Connecting);
         let notice = live.as_ref().and_then(|s| s.notice.clone());
+        let busy = live.as_ref().is_some_and(|s| s.busy);
         let reconnecting = live.as_ref().is_some_and(|s| s.reconnecting());
+        let waiting_challenge = live.as_ref().is_some_and(|s| s.waiting_challenge());
+        let connecting_summary = live
+            .as_ref()
+            .filter(|s| s.phase() == Some(Phase::Connecting) && !s.waiting_challenge())
+            .map(|s| s.connecting_summary());
+        let failure_detail = live
+            .as_ref()
+            .filter(|s| s.notice.is_none())
+            .and_then(|s| s.last_failure_detail());
         drop(live);
+        let active_challenge = status
+            .as_ref()
+            .filter(|_| phase == Some(Phase::Connecting))
+            .and_then(|s| s.auth_challenge.clone());
         let session_end = status
             .as_ref()
             .filter(|_| !matches!(phase, Some(Phase::Connecting | Phase::Stopping)))
@@ -1055,7 +1632,7 @@ impl Render for Desktop {
         } else if session_end.is_some() {
             ("连接已结束", 0xe1ad68)
         } else {
-            phase_style(phase, reconnecting)
+            phase_style(phase, reconnecting, waiting_challenge)
         };
         let update = self.updates.lock().map(|s| s.clone()).unwrap_or_default();
         let update_label = update.label();
@@ -1085,16 +1662,31 @@ impl Render for Desktop {
                             .child("EasyConnect"),
                     )
                     .child(
-                        Button::new("updates")
-                            .label(update_label)
-                            .small()
-                            .rounded_none()
-                            .when(update.can_install(), |button| button.primary())
-                            .disabled(update.busy())
-                            .on_click(cx.listener(|view, _, _, _| {
-                                updates::activate(view.updates.clone());
-                                view.last_update = Instant::now();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("open-logs-header")
+                                    .label("日志")
+                                    .small()
+                                    .rounded_none()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_logs(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("updates")
+                                    .label(update_label)
+                                    .small()
+                                    .rounded_none()
+                                    .when(update.can_install(), |button| button.primary())
+                                    .disabled(update.busy())
+                                    .on_click(cx.listener(|view, _, _, _| {
+                                        updates::activate(view.updates.clone());
+                                        view.last_update = Instant::now();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -1127,6 +1719,16 @@ impl Render for Desktop {
                         )
                     })
                     .when(show_resources, |s| {
+                        let connected = status.as_ref().expect("connected status");
+                        let summary_parts: Vec<String> = [
+                            connected.address.as_ref().map(|ip| format!("IPv4 {ip}")),
+                            connected.interface.clone(),
+                            (connected.routes > 0).then(|| format!("{} 条路由", connected.routes)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        let copied_host = self.copied_host.as_ref().map(|(h, _)| h.as_str());
                         s.child(
                             div()
                                 .flex()
@@ -1159,8 +1761,23 @@ impl Render for Desktop {
                                                 })),
                                         ),
                                 )
+                                .when(!summary_parts.is_empty(), |s| {
+                                    s.child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .border_1()
+                                            .border_color(rgb(0x284339))
+                                            .bg(rgb(0x14241f))
+                                            .text_size(px(12.))
+                                            .text_color(rgb(0x72cfa7))
+                                            .child(summary_parts.join(" · ")),
+                                    )
+                                })
                                 .child(resources::catalog(
-                                    &status.as_ref().expect("connected status").resource_catalog,
+                                    &connected.resource_catalog,
+                                    copied_host,
+                                    cx,
                                 )),
                         )
                     })
@@ -1173,10 +1790,62 @@ impl Render for Desktop {
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
-                                .when(!self.tailscale_client,|s|{s
+                                .when(!self.tailscale_client && active_challenge.is_none(),|s|{s
                                 .child(field("网关 URL", &self.gateway))
                                 .child(field("账号", &self.username))
-                                .child(field("密码", &self.password))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .h(px(16.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(0x91a2b4))
+                                                        .child("密码"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("toggle-password-visible")
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(0x6bc9f3))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.text_color(rgb(0xa4e0fa)))
+                                                        .on_click(cx.listener(
+                                                            |view, _, window, cx| {
+                                                                view.toggle_password_visibility(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(if self.password_visible {
+                                                            "隐藏"
+                                                        } else {
+                                                            "显示"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            gpui::Styled::h(
+                                                Input::new(&self.password).small().rounded_none(),
+                                                px(36.),
+                                            )
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .text_size(px(14.)),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -1225,32 +1894,234 @@ impl Render for Desktop {
                                         ),
                                 )
                                 })
-                                .child(
-                                    div().flex().gap(px(8.)).child(
-                                        Button::new("connect")
-                                            .label(connect_label)
-                                            .primary()
-                                            .rounded_none()
-                                            .h(px(36.))
-                                            .flex_1()
-                                            .loading(loading)
-                                            .disabled(!can_connect && !can_disconnect)
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.startup_pending = false;
-                                                let can_disconnect = view
-                                                    .controller
-                                                    .live
-                                                    .lock()
-                                                    .is_ok_and(|s| s.can_disconnect());
-                                                if can_disconnect {
-                                                    view.controller.disconnect();
-                                                    cx.notify();
-                                                } else {
-                                                    view.connect(window, cx);
-                                                }
-                                            })),
-                                    ),
+                                .when_some(active_challenge.clone(), |s, challenge| {
+                                    let is_graphic = challenge.kind == AuthChallengeKind::GraphicCaptcha;
+                                    let is_sms = challenge.kind == AuthChallengeKind::Sms;
+                                    let error_text =
+                                        self.challenge_error.clone().or(challenge.error.clone());
+                                    let captcha_image = self.challenge_image.clone();
+                                    s.child(
+                                        div()
+                                            .id("auth-challenge-panel")
+                                            .w_full()
+                                            .p(px(12.))
+                                            .border_1()
+                                            .border_color(rgb(0x405064))
+                                            .bg(rgb(0x16202b))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(format!("登录验证 · {}", challenge.label())),
+                                            )
+                                            .when_some(challenge.prompt.clone(), |s, prompt| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(rgb(0x91a2b4))
+                                                        .child(prompt),
+                                                )
+                                            })
+                                            .when(is_graphic, |s| {
+                                                s.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(10.))
+                                                        .child(
+                                                            div()
+                                                                .id("captcha-image-box")
+                                                                .w(px(156.))
+                                                                .h(px(48.))
+                                                                .border_1()
+                                                                .border_color(rgb(0x405064))
+                                                                .bg(rgb(0xf4f7fa))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.refresh_challenge(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .when_some(
+                                                                    captcha_image,
+                                                                    |s, image| {
+                                                                        s.child(
+                                                                            img(image)
+                                                                                .w(px(148.))
+                                                                                .h(px(42.))
+                                                                                .object_fit(
+                                                                                    ObjectFit::Contain,
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            button(
+                                                                "refresh-captcha",
+                                                                "换一张",
+                                                                false,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |view, _, window, cx| {
+                                                                    view.refresh_challenge(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                            })
+                                            .child(field("验证码", &self.challenge_input))
+                                            .when_some(error_text, |s, message| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(rgb(0xe1ad68))
+                                                        .child(message),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        Button::new("submit-challenge")
+                                                            .label("提交验证")
+                                                            .primary()
+                                                            .rounded_none()
+                                                            .h(px(34.))
+                                                            .flex_1()
+                                                            .disabled(busy)
+                                                            .on_click(cx.listener(
+                                                                |view, _, window, cx| {
+                                                                    view.submit_challenge(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(is_sms && challenge.can_refresh, |s| {
+                                                        s.child(
+                                                            Button::new("resend-sms")
+                                                                .label("重新发送")
+                                                                .rounded_none()
+                                                                .h(px(34.))
+                                                                .disabled(busy)
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.refresh_challenge(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("cancel-challenge")
+                                                            .label("取消")
+                                                            .rounded_none()
+                                                            .h(px(34.))
+                                                            .disabled(!can_disconnect)
+                                                            .on_click(cx.listener(
+                                                                |view, _, _, cx| {
+                                                                    view.startup_pending = false;
+                                                                    view.controller.disconnect();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .when_some(connecting_summary, |s, summary| {
+                                    s.child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(0x5a482c))
+                                            .bg(rgb(0x262018))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(div().size(px(6.)).bg(rgb(0xe1ad68)))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0xe1ad68))
+                                                    .child(summary),
+                                            ),
+                                    )
+                                })
+                                .when(
+                                    !self.tailscale_client
+                                        && session_end.is_none()
+                                        && active_challenge.is_none(),
+                                    |s| {
+                                        s.when_some(failure_detail, |s, detail| {
+                                            s.child(
+                                                div()
+                                                    .p(px(10.))
+                                                    .border_1()
+                                                    .border_color(rgb(0x7c3438))
+                                                    .bg(rgb(0x2c181a))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_color(rgb(0xfca5a5))
+                                                            .child(detail),
+                                                    )
+                                                    .child(
+                                                        button("failure-open-logs", "查看日志", false)
+                                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                                view.open_logs(cx);
+                                                            })),
+                                                    ),
+                                            )
+                                        })
+                                    },
                                 )
+                                .when(active_challenge.is_none(), |s| {
+                                    let is_cancel = phase == Some(Phase::Connecting);
+                                    s.child(
+                                        div().flex().gap(px(8.)).child(
+                                            Button::new("connect")
+                                                .label(connect_label)
+                                                .when(!is_cancel, |button| button.primary())
+                                                .rounded_none()
+                                                .h(px(36.))
+                                                .flex_1()
+                                                .loading(loading)
+                                                .disabled(!can_connect && !can_disconnect)
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.startup_pending = false;
+                                                    let can_disconnect = view
+                                                        .controller
+                                                        .live
+                                                        .lock()
+                                                        .is_ok_and(|s| s.can_disconnect());
+                                                    if can_disconnect {
+                                                        view.controller.disconnect();
+                                                        cx.notify();
+                                                    } else {
+                                                        view.connect(window, cx);
+                                                    }
+                                                })),
+                                        ),
+                                    )
+                                })
                                 .when(self.tailscale_client,|s| {
                                     s.child(div().text_color(rgb(0x91a2b4)).child("使用已部署的 Tailscale 子网出口；请先安装并登录 Tailscale。"))
                                       .when_some(self.tailscale_summary.clone(),|s,summary|s.child(format!("最近检查：{} 个在线出口，{} 条已批准 IPv4 路由",summary.routers,summary.routes)))
@@ -1548,16 +2419,62 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn captcha_challenge_decodes_supported_images_and_rejects_invalid_payloads() {
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let valid = AuthChallengeInfo {
+            id: 1,
+            kind: AuthChallengeKind::GraphicCaptcha,
+            prompt: None,
+            error: None,
+            can_refresh: true,
+            cooldown_seconds: None,
+            image_base64: Some(ec_compat::auth::encode_base64(png_bytes)),
+            image_format: Some(CaptchaImageFormat::Png),
+        };
+        let image = gpui_image_from_challenge(&valid).unwrap();
+        assert_eq!(image.format, ImageFormat::Png);
+        assert_eq!(image.bytes, png_bytes);
+
+        let invalid = AuthChallengeInfo {
+            image_base64: Some("not-valid-b64!".into()),
+            ..valid
+        };
+        assert!(gpui_image_from_challenge(&invalid).is_none());
+    }
+
+    #[test]
     fn log_content_remains_literal_in_the_selectable_view() {
-        let lines = [
-            "[2026-10-13 12:34:56] <img src=\"https://example.com\"> & **原文**".into(),
+        let lines = vec![
             "第二行\n第三行".into(),
-        ]
-        .into();
+            "[2026-10-13 12:34:56] <img src=\"https://example.com\"> & **原文**".into(),
+        ];
         assert_eq!(
-            log_html(&lines),
-            "<p>[2026-10-13 12:34:56] &lt;img src=\"https://example.com\"&gt; &amp; **原文**</p><p>第二行<br>第三行</p>"
+            log_html_entries(&lines),
+            "<p>第二行<br>第三行</p><p>[2026-10-13 12:34:56] &lt;img src=\"https://example.com\"&gt; &amp; **原文**</p>"
         );
+    }
+
+    #[test]
+    fn log_pagination_merges_initial_older_and_live_delta_newest_first() {
+        let mut state = LogPageState {
+            entries: Vec::new(),
+            total: 0,
+            synced_seq: 0,
+        };
+        state.apply(LogLoadMode::Reset, vec!["e5".into(), "e4".into()], 5, 5);
+        assert_eq!(state.entries, vec!["e5", "e4"]);
+        assert_eq!(state.total, 5);
+        state.apply(
+            LogLoadMode::AppendOlder,
+            vec!["e3".into(), "e2".into()],
+            5,
+            5,
+        );
+        assert_eq!(state.entries, vec!["e5", "e4", "e3", "e2"]);
+        state.apply(LogLoadMode::PrependDelta, vec!["e6".into()], 6, 6);
+        assert_eq!(state.entries, vec!["e6", "e5", "e4", "e3", "e2"]);
+        assert_eq!(state.total, 6);
+        assert_eq!(state.synced_seq, 6);
     }
 
     #[test]

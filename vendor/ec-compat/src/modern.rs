@@ -216,6 +216,18 @@ pub fn parse_address_reply(reply: &[u8]) -> Result<Ipv4Addr> {
     Ok(Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]))
 }
 
+/// Extracts the gateway's internal LAN/tunnel peer IPv4 from a full 36-byte
+/// `RequestAddress` reply (matching `svpnservice` `HandCmdMsg` offset `0x10`
+/// minus the legacy 4-byte `AABB` magic). Used as the destination of data
+/// heartbeat ICMP probes when present and valid.
+pub(crate) fn parse_lan_address_reply(reply: &[u8]) -> Option<Ipv4Addr> {
+    if reply.len() < 16 || reply[0] != ModernCommand::RequestAddress as u8 {
+        return None;
+    }
+    let ip = Ipv4Addr::new(reply[12], reply[13], reply[14], reply[15]);
+    (!ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()).then_some(ip)
+}
+
 pub fn validate_channel_reply(reply: &[u8], command: ModernCommand) -> Result<()> {
     let expected = match command {
         ModernCommand::Send => 2,
@@ -725,13 +737,41 @@ pub(crate) fn connect_gateway_tcp(address: SocketAddr, timeout: Duration) -> Res
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;
-    SockRef::from(&stream).set_tcp_keepalive(
-        &TcpKeepalive::new()
-            .with_time(GATEWAY_KEEPALIVE_IDLE)
-            .with_interval(GATEWAY_KEEPALIVE_INTERVAL)
-            .with_retries(GATEWAY_KEEPALIVE_RETRIES),
-    )?;
+    apply_gateway_keepalive(SockRef::from(&stream))?;
     Ok(stream)
+}
+
+fn apply_gateway_keepalive(socket: SockRef<'_>) -> std::io::Result<()> {
+    let full = TcpKeepalive::new()
+        .with_time(GATEWAY_KEEPALIVE_IDLE)
+        .with_interval(GATEWAY_KEEPALIVE_INTERVAL)
+        .with_retries(GATEWAY_KEEPALIVE_RETRIES);
+    match socket.set_tcp_keepalive(&full) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Older Windows 10 builds and third-party Winsock LSP / proxy
+            // filters may reject TCP_KEEPCNT (`with_retries`) while accepting
+            // SIO_KEEPALIVE_VALS (`with_time` + `with_interval`).
+            let basic = TcpKeepalive::new()
+                .with_time(GATEWAY_KEEPALIVE_IDLE)
+                .with_interval(GATEWAY_KEEPALIVE_INTERVAL);
+            match socket.set_tcp_keepalive(&basic) {
+                Ok(()) => Ok(()),
+                Err(fallback_error)
+                    if matches!(
+                        fallback_error.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                    ) || matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(_) => Err(error),
+            }
+        }
+    }
 }
 
 fn resolve_gateway(url: &Url) -> Result<(String, SocketAddr)> {
@@ -908,6 +948,16 @@ mod tests {
             parse_address_reply(&[0, 0, 0, 0, 10, 0, 0, 9]).unwrap(),
             Ipv4Addr::new(10, 0, 0, 9)
         );
+        assert_eq!(parse_lan_address_reply(&[0, 0, 0, 0, 10, 0, 0, 9]), None);
+        let mut full_reply = [0_u8; 36];
+        full_reply[4..8].copy_from_slice(&[10, 0, 0, 9]);
+        full_reply[12..16].copy_from_slice(&[14, 15, 14, 1]);
+        assert_eq!(
+            parse_lan_address_reply(&full_reply),
+            Some(Ipv4Addr::new(14, 15, 14, 1))
+        );
+        full_reply[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(parse_lan_address_reply(&full_reply), None);
         assert!(parse_address_reply(&[0; 7]).is_err());
         assert!(validate_channel_reply(&[2], ModernCommand::Send).is_ok());
         assert!(validate_channel_reply(&[1], ModernCommand::Receive).is_ok());

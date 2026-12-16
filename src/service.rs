@@ -27,6 +27,15 @@ mod macos_install;
 mod reconnect;
 use reconnect::Reconnect;
 pub(crate) const TRANSIENT_FAILURE_EVENT: &str = "EC_TRANSIENT_CONNECTION_FAILURE";
+pub(crate) const AUTH_CHALLENGE_EVENT: &str = "EC_AUTH_CHALLENGE:";
+pub(crate) const AUTH_CHALLENGE_CLEARED_EVENT: &str = "EC_AUTH_CHALLENGE_CLEARED";
+const MAX_CHALLENGE_CODE_LEN: usize = 128;
+const MAX_PROTOCOL_LINE_BYTES: u64 = 256 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 8192;
+const MAX_BUFFERED_LOGS: usize = 1000;
+const MAX_BUFFERED_LOG_BYTES: usize = 128 * 1024;
+const POLL_TAIL_LOGS: usize = 5;
+const MAX_LOG_PAGE_LIMIT: usize = 200;
 #[cfg(target_os = "windows")]
 const PORT: u16 = 40571;
 const LIMIT: u64 = 16384;
@@ -59,9 +68,59 @@ fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
     Ok(PathBuf::from(owned))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuthChallengeInfo {
+    pub id: u64,
+    pub kind: ec_compat::auth::AuthChallengeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub can_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_format: Option<ec_compat::auth::CaptchaImageFormat>,
+}
+
+impl AuthChallengeInfo {
+    pub fn from_challenge(id: u64, challenge: &ec_compat::auth::AuthChallenge) -> Self {
+        Self {
+            id,
+            kind: challenge.kind,
+            prompt: challenge.prompt.clone(),
+            error: challenge.error.clone(),
+            can_refresh: challenge.can_refresh,
+            cooldown_seconds: challenge.cooldown_seconds,
+            image_base64: (!challenge.image_bytes.is_empty())
+                .then(|| ec_compat::auth::encode_base64(&challenge.image_bytes)),
+            image_format: challenge.image_format,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            ec_compat::auth::AuthChallengeKind::GraphicCaptcha => "图形验证码",
+            ec_compat::auth::AuthChallengeKind::Sms => "短信验证码",
+            ec_compat::auth::AuthChallengeKind::Token => "动态口令",
+            ec_compat::auth::AuthChallengeKind::RadiusChallenge => "挑战认证",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Status,
+    /// Lightweight status poll for UI refresh: returns only the latest few log
+    /// lines plus `log_total`/`log_seq` so polling stays cheap with large logs.
+    Poll,
+    /// On-demand reverse-chronological log page (newest first).
+    Logs {
+        offset: usize,
+        limit: usize,
+    },
     Disconnect,
     Connect {
         gateway: String,
@@ -69,11 +128,24 @@ pub enum Request {
         password: String,
         cert_sha256: Option<String>,
     },
+    SubmitChallenge {
+        id: u64,
+        code: String,
+    },
+    RefreshChallenge {
+        id: u64,
+    },
 }
 impl Drop for Request {
     fn drop(&mut self) {
-        if let Self::Connect { password, .. } = self {
-            password.zeroize();
+        match self {
+            Self::Connect { password, .. } => password.zeroize(),
+            Self::SubmitChallenge { code, .. } => code.zeroize(),
+            Self::Status
+            | Self::Poll
+            | Self::Logs { .. }
+            | Self::Disconnect
+            | Self::RefreshChallenge { .. } => {}
         }
     }
 }
@@ -162,7 +234,7 @@ pub enum Phase {
     Stopping,
     Failed,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub phase: Phase,
     pub interface: Option<String>,
@@ -171,6 +243,10 @@ pub struct Status {
     pub resources: usize,
     pub groups: usize,
     pub logs: VecDeque<String>,
+    #[serde(default)]
+    pub log_total: usize,
+    #[serde(default)]
+    pub log_seq: u64,
     pub version: String,
     #[serde(default)]
     pub password_policy: Option<ec_compat::password::PasswordPolicy>,
@@ -180,6 +256,8 @@ pub struct Status {
     pub session_end: Option<ec_compat::session_status::SessionEndReason>,
     #[serde(default)]
     pub reconnect_attempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_challenge: Option<AuthChallengeInfo>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -191,11 +269,14 @@ impl Default for Status {
             resources: 0,
             groups: 0,
             logs: VecDeque::new(),
+            log_total: 0,
+            log_seq: 0,
             version: env!("CARGO_PKG_VERSION").into(),
             password_policy: None,
             resource_catalog: Default::default(),
             session_end: None,
             reconnect_attempt: 0,
+            auth_challenge: None,
         }
     }
 }
@@ -213,9 +294,19 @@ pub fn current_owner() -> Result<String> {
     }
     #[cfg(target_os = "windows")]
     {
+        static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        if let Some(owner) = OWNER.get() {
+            return Ok(owner.clone());
+        }
         let out = crate::windows::command("whoami.exe")
             .args(["/user", "/fo", "csv", "/nh"])
             .output()?;
+        if !out.status.success() {
+            bail!(
+                "whoami.exe failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         let owner = text
             .split('"')
@@ -223,6 +314,7 @@ pub fn current_owner() -> Result<String> {
             .context("user SID unavailable")?
             .to_owned();
         validate_owner(&owner)?;
+        let _ = OWNER.set(owner.clone());
         Ok(owner)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -315,37 +407,73 @@ fn connect_broker(owner: &str) -> Result<TcpStream> {
     }
     Ok(socket)
 }
+#[cfg(any(target_os = "windows", test))]
+fn windows_netstat_matches_listener(text: &str, endpoint: &str, pid: u32) -> bool {
+    text.lines().any(|line| {
+        let p: Vec<_> = line.split_whitespace().collect();
+        p.len() >= 5
+            && p.get(1) == Some(&endpoint)
+            && matches!(p.get(2).copied(), Some("0.0.0.0:0" | "*:*"))
+            && p.last().and_then(|v| v.parse::<u32>().ok()) == Some(pid)
+    })
+}
+#[cfg(target_os = "windows")]
+fn windows_scm_status() -> Result<Option<windows_service::service::ServiceStatus>> {
+    use windows_service::{
+        service::ServiceAccess,
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(error))
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(service.query_status()?))
+}
 #[cfg(target_os = "windows")]
 fn connect_broker(_: &str) -> Result<TcpStream> {
-    let socket = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_secs(2))
+    static VERIFIED_PID: Mutex<Option<u32>> = Mutex::new(None);
+    let pid = windows_scm_status()?
+        .and_then(|status| status.process_id)
+        .filter(|pid| *pid != 0)
         .context("background service is not running")?;
-    let status = crate::windows::command("sc.exe")
-        .args(["queryex", NAME])
-        .output()?;
-    let text = String::from_utf8_lossy(&status.stdout);
-    let pid = text
-        .lines()
-        .find_map(|s| {
-            s.trim()
-                .strip_prefix("PID")
-                .and_then(|s| s.trim().strip_prefix(':'))
-                .and_then(|s| s.trim().parse::<u32>().ok())
-        })
-        .filter(|p| *p != 0)
-        .context("broker SCM identity unavailable")?;
-    let table = crate::windows::command("netstat.exe")
-        .args(["-ano", "-p", "tcp"])
-        .output()?;
     let endpoint = format!("127.0.0.1:{PORT}");
-    let text = String::from_utf8_lossy(&table.stdout);
-    if !text.lines().any(|line| {
-        let p: Vec<_> = line.split_whitespace().collect();
-        p.get(1) == Some(&endpoint.as_str())
-            && p.last().and_then(|v| v.parse::<u32>().ok()) == Some(pid)
-    }) {
-        bail!("broker endpoint does not belong to the installed SCM service");
+    let cached = VERIFIED_PID
+        .lock()
+        .ok()
+        .is_some_and(|guard| *guard == Some(pid));
+    if !cached {
+        // Verify listener ownership BEFORE opening the broker socket so subprocess
+        // latency never exhausts the broker's 2-second handshake read timeout.
+        let table = crate::windows::command("netstat.exe")
+            .args(["-ano", "-p", "tcp"])
+            .output()?;
+        if !table.status.success() {
+            bail!("cannot verify Windows broker endpoint");
+        }
+        let text = String::from_utf8_lossy(&table.stdout);
+        if !windows_netstat_matches_listener(&text, &endpoint, pid) {
+            bail!("broker endpoint does not belong to the installed SCM service");
+        }
+        if let Ok(mut guard) = VERIFIED_PID.lock() {
+            *guard = Some(pid);
+        }
     }
-    Ok(socket)
+    match TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_secs(2)) {
+        Ok(socket) => Ok(socket),
+        Err(error) => {
+            if let Ok(mut guard) = VERIFIED_PID.lock() {
+                *guard = None;
+            }
+            Err(error).context("background service is not running")
+        }
+    }
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct SocketGuard(PathBuf);
@@ -452,6 +580,7 @@ struct Worker {
     connection: Option<Connection>,
     reconnect: Reconnect,
     transient_failure: Arc<AtomicBool>,
+    stopping_since: Option<(Instant, bool)>,
 }
 impl Worker {
     fn new() -> Self {
@@ -463,23 +592,42 @@ impl Worker {
             connection: None,
             reconnect: Reconnect::default(),
             transient_failure: Arc::new(AtomicBool::new(false)),
+            stopping_since: None,
         }
     }
 
     fn refresh(&mut self) -> Result<()> {
-        if let Some(child) = &mut self.child
-            && let Some(exit) = child.try_wait()?
-        {
-            #[cfg(target_os = "windows")]
-            crate::tun::cleanup_worker_dns(child.id());
-            self.child = None;
-            self.input = None;
-            // Drain terminal events before publishing exit or accepting a new
-            // connection; old reader threads must not mutate the next session.
-            for reader in self.log_readers.drain(..) {
-                let _ = reader.join();
+        if let Some(child) = &mut self.child {
+            let mut exited = child.try_wait()?;
+            if exited.is_none()
+                && let Some((started, was_connected)) = self.stopping_since
+            {
+                // Cancelling before a tunnel is established should never hang on
+                // a blocked TCP/TLS handshake; connected teardown gets a longer
+                // window to cleanly remove routes and DNS rules.
+                let grace = if was_connected {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(500)
+                };
+                if started.elapsed() >= grace {
+                    let _ = child.kill();
+                    exited = Some(child.wait()?);
+                }
             }
-            self.finished(exit.success(), Instant::now())?;
+            if let Some(exit) = exited {
+                #[cfg(target_os = "windows")]
+                crate::tun::cleanup_worker_dns(child.id());
+                self.child = None;
+                self.input = None;
+                self.stopping_since = None;
+                // Drain terminal events before publishing exit or accepting a new
+                // connection; old reader threads must not mutate the next session.
+                for reader in self.log_readers.drain(..) {
+                    let _ = reader.join();
+                }
+                self.finished(exit.success(), Instant::now())?;
+            }
         }
         Ok(())
     }
@@ -598,15 +746,25 @@ impl Worker {
             return Err(error.into());
         }
         self.transient_failure.store(false, Ordering::Relaxed);
-        let previous_logs = if preserve_logs {
-            std::mem::take(&mut state.logs)
+        let (previous_logs, previous_seq) = if preserve_logs {
+            (std::mem::take(&mut state.logs), state.log_seq)
         } else {
-            VecDeque::new()
+            // Keep log_seq monotonic across sessions so an open log window
+            // never mistakes a newly started session for an unchanged one.
+            let next_seq = if state.logs.is_empty() {
+                state.log_seq
+            } else {
+                state.log_seq.wrapping_add(1)
+            };
+            (VecDeque::new(), next_seq)
         };
+        let previous_total = previous_logs.len();
         *state = Status {
             phase: Phase::Connecting,
             reconnect_attempt: self.reconnect.attempt(),
             logs: previous_logs,
+            log_total: previous_total,
+            log_seq: previous_seq,
             ..Default::default()
         };
         if preserve_logs {
@@ -630,6 +788,7 @@ impl Worker {
         }
         self.child = Some(child);
         self.input = Some(input);
+        self.stopping_since = None;
         Ok(())
     }
 
@@ -643,19 +802,61 @@ impl Worker {
         self.refresh()?;
         match request {
             Request::Status => {}
+            Request::Poll => {
+                let state = self
+                    .status
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+                let mut lite = state.clone();
+                lite.log_total = state.logs.len();
+                let skip = state.logs.len().saturating_sub(POLL_TAIL_LOGS);
+                lite.logs = state.logs.iter().skip(skip).cloned().collect();
+                return Ok(lite);
+            }
+            Request::Logs { offset, limit } => {
+                let state = self
+                    .status
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+                let count = (*limit).min(MAX_LOG_PAGE_LIMIT);
+                let page: VecDeque<String> = state
+                    .logs
+                    .iter()
+                    .rev()
+                    .skip(*offset)
+                    .take(count)
+                    .cloned()
+                    .collect();
+                return Ok(Status {
+                    phase: state.phase,
+                    logs: page,
+                    log_total: state.logs.len(),
+                    log_seq: state.log_seq,
+                    version: state.version.clone(),
+                    ..Default::default()
+                });
+            }
             Request::Disconnect => {
-                {
+                let was_connected = {
                     let mut state = self
                         .status
                         .lock()
                         .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+                    let was_connected =
+                        state.phase == Phase::Connected || state.interface.is_some();
                     state.session_end = None;
                     state.reconnect_attempt = 0;
+                    state.auth_challenge = None;
                     if self.child.is_some() {
                         state.phase = Phase::Stopping;
                     } else {
                         state.phase = Phase::Disconnected;
                     }
+                    was_connected
+                };
+                if self.child.is_some() {
+                    self.stopping_since
+                        .get_or_insert_with(|| (Instant::now(), was_connected));
                 }
                 if let Some(input) = &mut self.input
                     && let Err(error) = input.write_all(b"stop\n").and_then(|_| input.flush())
@@ -684,12 +885,66 @@ impl Worker {
                 self.start(&connection, false)?;
                 self.connection = Some(connection);
             }
+            Request::SubmitChallenge { id, code } => {
+                let trimmed = code.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_CHALLENGE_CODE_LEN
+                    || trimmed.contains(['\n', '\r', '\0'])
+                {
+                    bail!("验证码不能为空且不能包含换行符");
+                }
+                if self.child.is_none() {
+                    bail!("当前没有等待验证的连接");
+                }
+                {
+                    let mut state = self
+                        .status
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+                    let matches = state
+                        .auth_challenge
+                        .as_ref()
+                        .is_some_and(|challenge| challenge.id == *id);
+                    if !matches {
+                        bail!("验证码已过期或已刷新，请重新输入");
+                    }
+                    state.auth_challenge = None;
+                }
+                let line = Zeroizing::new(format!("auth_code:{trimmed}\n"));
+                let input = self.input.as_mut().context("worker input missing")?;
+                input.write_all(line.as_bytes())?;
+                input.flush()?;
+            }
+            Request::RefreshChallenge { id } => {
+                if self.child.is_none() {
+                    bail!("当前没有等待验证的连接");
+                }
+                {
+                    let mut state = self
+                        .status
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+                    let matches = state
+                        .auth_challenge
+                        .as_ref()
+                        .is_some_and(|challenge| challenge.id == *id && challenge.can_refresh);
+                    if !matches {
+                        bail!("当前验证码不支持刷新或已过期");
+                    }
+                    state.auth_challenge = None;
+                }
+                let input = self.input.as_mut().context("worker input missing")?;
+                input.write_all(b"auth_refresh\n")?;
+                input.flush()?;
+            }
         }
-        Ok(self
+        let mut snapshot = self
             .status
             .lock()
             .map_err(|_| anyhow::anyhow!("state lock poisoned"))?
-            .clone())
+            .clone();
+        snapshot.log_total = snapshot.logs.len();
+        Ok(snapshot)
     }
 }
 impl Drop for Worker {
@@ -730,6 +985,31 @@ fn finish_worker(state: &mut Status, success: bool) {
     state.resources = 0;
     state.groups = 0;
     state.resource_catalog = Default::default();
+    state.auth_challenge = None;
+}
+
+fn parse_tun_ready_line(line: &str) -> Option<(String, String, usize)> {
+    let rest = line.strip_prefix("TUN ready:")?.trim();
+    let summary = rest.split(';').next()?.trim();
+    let mut parts = summary.split(',');
+    let interface = parts.next()?.trim();
+    if interface.is_empty() {
+        return None;
+    }
+    let mut address = None;
+    let mut routes = 0;
+    for part in parts {
+        let part = part.trim();
+        if let Some(ip) = part.strip_prefix("IPv4 ") {
+            let ip = ip.trim();
+            if !ip.is_empty() {
+                address = Some(ip.to_owned());
+            }
+        } else if let Some(count) = part.strip_suffix(" routes") {
+            routes = count.trim().parse().ok()?;
+        }
+    }
+    Some((interface.to_owned(), address?, routes))
 }
 
 fn ingest_worker_line(state: &mut Status, line: String) {
@@ -740,6 +1020,24 @@ fn ingest_worker_line(state: &mut Status, line: String) {
         }
         return;
     }
+    if line == AUTH_CHALLENGE_CLEARED_EVENT {
+        state.auth_challenge = None;
+        return;
+    }
+    if let Some(payload) = line.strip_prefix(AUTH_CHALLENGE_EVENT) {
+        if let Ok(challenge) = serde_json::from_str::<AuthChallengeInfo>(payload) {
+            let label = challenge.label();
+            let detail = challenge
+                .error
+                .as_deref()
+                .or(challenge.prompt.as_deref())
+                .map(|text| format!("：{text}"))
+                .unwrap_or_default();
+            state.auth_challenge = Some(challenge);
+            append_log(state, format!("网关要求输入{label}{detail}"));
+        }
+        return;
+    }
     if state.resource_catalog.consume_event(&line) {
         return;
     }
@@ -747,21 +1045,33 @@ fn ingest_worker_line(state: &mut Status, line: String) {
         state.password_policy = Some(policy);
     }
     let words: Vec<_> = line.split_whitespace().collect();
-    if line.starts_with("TUN ready:") && state.phase == Phase::Connecting {
+    if let Some((interface, address, routes)) = parse_tun_ready_line(&line)
+        && state.phase == Phase::Connecting
+    {
         state.phase = Phase::Connected;
+        state.auth_challenge = None;
         if state.reconnect_attempt > 0 {
             append_log(state, "自动重连成功。".into());
             state.reconnect_attempt = 0;
         }
-        state.interface = words.get(2).map(|s| s.trim_end_matches(',').into());
-        state.address = words.get(4).map(|s| s.trim_end_matches(',').into());
-        state.routes = words.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+        state.interface = Some(interface);
+        state.address = Some(address);
+        state.routes = routes;
     }
     if line.starts_with("Loaded ") {
         state.resources = words.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         state.groups = words.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
     }
-    append_log(state, line);
+    let truncated = if line.len() > MAX_LOG_LINE_BYTES {
+        let mut end = MAX_LOG_LINE_BYTES;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line[..end].to_owned()
+    } else {
+        line
+    };
+    append_log(state, truncated);
 }
 
 fn append_log(state: &mut Status, line: String) {
@@ -769,9 +1079,13 @@ fn append_log(state: &mut Status, line: String) {
     // refreshes and reopening the log window must not change the event time.
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     state.logs.push_back(format!("[{timestamp}] {line}"));
-    while state.logs.len() > 100 || state.logs.iter().map(String::len).sum::<usize>() > 64 * 1024 {
+    while state.logs.len() > MAX_BUFFERED_LOGS
+        || state.logs.iter().map(String::len).sum::<usize>() > MAX_BUFFERED_LOG_BYTES
+    {
         state.logs.pop_front();
     }
+    state.log_total = state.logs.len();
+    state.log_seq = state.log_seq.wrapping_add(1);
 }
 
 fn logs(
@@ -783,7 +1097,11 @@ fn logs(
         let mut reader = BufReader::new(reader);
         loop {
             let mut bytes = Vec::new();
-            match reader.by_ref().take(8192).read_until(b'\n', &mut bytes) {
+            match reader
+                .by_ref()
+                .take(MAX_PROTOCOL_LINE_BYTES)
+                .read_until(b'\n', &mut bytes)
+            {
                 Ok(0) | Err(_) => break,
                 _ => {}
             }
@@ -836,7 +1154,40 @@ pub fn run(owner: &str, stop: Arc<AtomicBool>) -> Result<()> {
     crate::tun::preflight()?;
     let capability = token(owner)?;
     #[cfg(target_os = "windows")]
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT))?;
+    let listener = {
+        let mut bound = None;
+        let mut last_error = None;
+        for attempt in 0..20 {
+            match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT)) {
+                Ok(listener) => {
+                    bound = Some(listener);
+                    break;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && attempt + 1 < 20
+                        && !stop.load(Ordering::Relaxed) =>
+                {
+                    last_error = Some(error);
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match bound {
+            Some(listener) => listener,
+            None => {
+                return Err(last_error
+                    .unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "Windows broker port unavailable",
+                        )
+                    })
+                    .into());
+            }
+        }
+    };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (listener, _socket_guard) = {
         use std::{
@@ -975,6 +1326,49 @@ fn install_macos(owner: &str, token: &std::path::Path) -> Result<()> {
 pub(crate) fn installed_macos_version() -> Result<Option<String>> {
     macos_install::installed_version()
 }
+#[cfg(all(target_os = "windows", feature = "desktop"))]
+pub(crate) fn installed_windows_version() -> Result<Option<String>> {
+    use windows_service::service::ServiceState;
+    let dir = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)?
+        .join("EasyConnect Rust");
+    let binary = dir.join("easy-connect.exe");
+    if !binary.is_file() || !dir.join("wintun.dll").is_file() {
+        return Ok(None);
+    }
+    let Some(scm) = windows_scm_status()? else {
+        return Ok(None);
+    };
+    let output = crate::windows::command(&binary)
+        .arg("--version")
+        .output()
+        .context("无法读取已安装的后台版本，请点击重试修复")?;
+    if !output.status.success() {
+        bail!("无法读取已安装的后台版本，请点击重试修复");
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text
+        .trim()
+        .strip_prefix("easy-connect ")
+        .filter(|version| !version.is_empty())
+        .context("已安装的后台版本无效，请点击重试修复")?
+        .to_owned();
+    let newer = semver::Version::parse(&version)
+        .ok()
+        .zip(semver::Version::parse(env!("CARGO_PKG_VERSION")).ok())
+        .is_some_and(|(installed, current)| installed > current);
+    // Preserve downgrade protection even if stopped; otherwise only wait out
+    // startup when SCM reports the service is running or starting.
+    if newer
+        || matches!(
+            scm.current_state,
+            ServiceState::Running | ServiceState::StartPending
+        )
+    {
+        Ok(Some(version))
+    } else {
+        Ok(None)
+    }
+}
 #[cfg(target_os = "windows")]
 fn stop_windows_service() -> Result<()> {
     use windows_service::{
@@ -994,7 +1388,14 @@ fn stop_windows_service() -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    let status = service.query_status()?;
+    let mut status = service.query_status()?;
+    for _ in 0..20 {
+        if status.current_state != ServiceState::StartPending {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        status = service.query_status()?;
+    }
     if status.current_state == ServiceState::Stopped {
         return Ok(());
     }
@@ -1030,16 +1431,45 @@ fn stop_windows_service() -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
+fn same_windows_file(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn format_command_failure(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("exit {:?}: {stdout}; {stderr}", output.status.code()),
+        (false, true) => format!("exit {:?}: {stdout}", output.status.code()),
+        (true, false) => format!("exit {:?}: {stderr}", output.status.code()),
+        (true, true) => format!("exit {:?}", output.status.code()),
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn install_windows(owner: &str, token: &std::path::Path) -> Result<()> {
     let source = std::env::current_exe()?;
+    let source_dll = source.with_file_name("wintun.dll");
+    if !source_dll.is_file() {
+        bail!("wintun.dll is missing beside easy-connect.exe; use the complete release package");
+    }
     let dir = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)?
         .join("EasyConnect Rust");
     std::fs::create_dir_all(&dir)?;
     stop_windows_service()?;
     let binary = dir.join("easy-connect.exe");
-    std::fs::copy(&source, &binary)?;
-    std::fs::copy(source.with_file_name("wintun.dll"), dir.join("wintun.dll"))?;
-    if !crate::windows::command("icacls.exe")
+    if !same_windows_file(&source, &binary) {
+        std::fs::copy(&source, &binary).context("cannot copy easy-connect.exe")?;
+    }
+    let target_dll = dir.join("wintun.dll");
+    if !same_windows_file(&source_dll, &target_dll) {
+        std::fs::copy(&source_dll, &target_dll).context("cannot copy wintun.dll")?;
+    }
+    let icacls = crate::windows::command("icacls.exe")
         .arg(token)
         .args([
             "/inheritance:r",
@@ -1048,10 +1478,12 @@ fn install_windows(owner: &str, token: &std::path::Path) -> Result<()> {
             "*S-1-5-32-544:F",
             &format!("*{owner}:R"),
         ])
-        .status()?
-        .success()
-    {
-        bail!("cannot protect service capability");
+        .output()?;
+    if !icacls.status.success() {
+        bail!(
+            "cannot protect service capability ({})",
+            format_command_failure(&icacls)
+        );
     }
     let exists = crate::windows::command("sc.exe")
         .args(["query", NAME])
@@ -1060,7 +1492,7 @@ fn install_windows(owner: &str, token: &std::path::Path) -> Result<()> {
         .status()?
         .success();
     let bin = format!("\"{}\" service --owner {owner}", binary.display());
-    if !crate::windows::command("sc.exe")
+    let configure = crate::windows::command("sc.exe")
         .args([
             if exists { "config" } else { "create" },
             NAME,
@@ -1069,17 +1501,30 @@ fn install_windows(owner: &str, token: &std::path::Path) -> Result<()> {
             "start=",
             "auto",
         ])
-        .status()?
-        .success()
-    {
-        bail!("cannot install Windows service");
+        .output()?;
+    if !configure.status.success() {
+        bail!(
+            "cannot install Windows service ({})",
+            format_command_failure(&configure)
+        );
     }
-    if !crate::windows::command("sc.exe")
+    let start = crate::windows::command("sc.exe")
         .args(["start", NAME])
-        .status()?
-        .success()
-    {
-        bail!("cannot start Windows service");
+        .output()?;
+    if !start.status.success() {
+        let already_active = windows_scm_status().ok().flatten().is_some_and(|status| {
+            matches!(
+                status.current_state,
+                windows_service::service::ServiceState::Running
+                    | windows_service::service::ServiceState::StartPending
+            )
+        });
+        if !already_active {
+            bail!(
+                "cannot start Windows service ({})",
+                format_command_failure(&start)
+            );
+        }
     }
     Ok(())
 }
@@ -1107,20 +1552,25 @@ pub fn run_windows(owner: String) -> Result<()> {
         }) else {
             return;
         };
-        let status = |state| ServiceStatus {
+        let status = |state, exit_code| ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
+            exit_code,
             checkpoint: 0,
             wait_hint: Duration::default(),
             process_id: None,
         };
-        let _ = handler.set_service_status(status(ServiceState::Running));
-        if let Some(owner) = OWNER.get() {
-            let _ = run(owner, stopped);
-        }
-        let _ = handler.set_service_status(status(ServiceState::Stopped));
+        let _ =
+            handler.set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)));
+        let exit_code = match OWNER.get() {
+            Some(owner) => match run(owner, stopped) {
+                Ok(()) => ServiceExitCode::Win32(0),
+                Err(_) => ServiceExitCode::ServiceSpecific(1),
+            },
+            None => ServiceExitCode::ServiceSpecific(1),
+        };
+        let _ = handler.set_service_status(status(ServiceState::Stopped, exit_code));
     }
     let _ = OWNER.set(owner);
     windows_service::service_dispatcher::start(NAME, entry)?;
@@ -1148,6 +1598,153 @@ mod tests {
             ..Default::default()
         };
         worker
+    }
+
+    #[test]
+    fn poll_trims_logs_and_logs_request_paginates_newest_first() -> Result<()> {
+        let mut worker = Worker::new();
+        {
+            let mut state = worker.status.lock().unwrap();
+            for index in 1..=12 {
+                append_log(&mut state, format!("event-{index}"));
+            }
+        }
+        let polled = worker.handle(&Request::Poll)?;
+        assert_eq!(polled.log_total, 12);
+        assert_eq!(polled.log_seq, 12);
+        assert_eq!(polled.logs.len(), POLL_TAIL_LOGS);
+        assert!(polled.logs.back().unwrap().ends_with("event-12"));
+
+        let page1 = worker.handle(&Request::Logs {
+            offset: 0,
+            limit: 4,
+        })?;
+        assert_eq!(page1.log_total, 12);
+        assert_eq!(page1.logs.len(), 4);
+        assert!(page1.logs[0].ends_with("event-12"));
+        assert!(page1.logs[3].ends_with("event-9"));
+
+        let page2 = worker.handle(&Request::Logs {
+            offset: 4,
+            limit: 4,
+        })?;
+        assert_eq!(page2.logs.len(), 4);
+        assert!(page2.logs[0].ends_with("event-8"));
+        assert!(page2.logs[3].ends_with("event-5"));
+
+        let beyond = worker.handle(&Request::Logs {
+            offset: 100,
+            limit: 10,
+        })?;
+        assert!(beyond.logs.is_empty());
+        assert_eq!(beyond.log_total, 12);
+        Ok(())
+    }
+
+    #[test]
+    fn auth_challenge_events_populate_status_without_leaking_image_base64_to_logs() {
+        let mut status = Status {
+            phase: Phase::Connecting,
+            ..Default::default()
+        };
+        let challenge = AuthChallengeInfo {
+            id: 1,
+            kind: ec_compat::auth::AuthChallengeKind::GraphicCaptcha,
+            prompt: None,
+            error: Some("图形验证码错误".into()),
+            can_refresh: true,
+            cooldown_seconds: None,
+            image_base64: Some("iVBORw0KGgoAAAANSUhEUg==".into()),
+            image_format: Some(ec_compat::auth::CaptchaImageFormat::Png),
+        };
+        let line = format!(
+            "{AUTH_CHALLENGE_EVENT}{}",
+            serde_json::to_string(&challenge).unwrap()
+        );
+        ingest_worker_line(&mut status, line);
+        assert_eq!(status.auth_challenge.as_ref(), Some(&challenge));
+        assert!(status.logs.iter().any(|l| l.contains("图形验证码")));
+        assert!(!status.logs.iter().any(|l| l.contains("iVBORw0KGgo")));
+
+        ingest_worker_line(&mut status, AUTH_CHALLENGE_CLEARED_EVENT.into());
+        assert!(status.auth_challenge.is_none());
+
+        ingest_worker_line(
+            &mut status,
+            format!(
+                "{AUTH_CHALLENGE_EVENT}{}",
+                serde_json::to_string(&challenge).unwrap()
+            ),
+        );
+        finish_worker(&mut status, false);
+        assert!(status.auth_challenge.is_none());
+    }
+
+    #[test]
+    fn submit_and_refresh_challenge_reject_invalid_code_or_missing_worker() {
+        let mut worker = Worker::new();
+        assert!(
+            worker
+                .handle(&Request::SubmitChallenge {
+                    id: 1,
+                    code: "   ".into()
+                })
+                .is_err()
+        );
+        assert!(
+            worker
+                .handle(&Request::SubmitChallenge {
+                    id: 1,
+                    code: "abc\nstop".into()
+                })
+                .is_err()
+        );
+        assert!(
+            worker
+                .handle(&Request::SubmitChallenge {
+                    id: 1,
+                    code: "1234".into()
+                })
+                .is_err()
+        );
+        assert!(worker.handle(&Request::RefreshChallenge { id: 1 }).is_err());
+    }
+
+    #[test]
+    fn tun_ready_parser_handles_windows_adapter_names_with_spaces() {
+        let line = "TUN ready: EasyConnectRust 2, IPv4 10.20.30.40, MTU 1400, 55 routes; TCP/UDP/ICMP forwarding enabled";
+        assert_eq!(
+            parse_tun_ready_line(line),
+            Some(("EasyConnectRust 2".into(), "10.20.30.40".into(), 55))
+        );
+        let mac = "TUN ready: utun6, IPv4 198.18.0.5, MTU 1400, 12 routes; TCP/UDP/ICMP forwarding enabled";
+        assert_eq!(
+            parse_tun_ready_line(mac),
+            Some(("utun6".into(), "198.18.0.5".into(), 12))
+        );
+        assert_eq!(parse_tun_ready_line("Loaded 10 resources"), None);
+    }
+
+    #[test]
+    fn windows_netstat_matcher_is_locale_independent_and_listener_only() {
+        let zh_cn = "\r\n  TCP    127.0.0.1:40571        0.0.0.0:0              侦听            4321\r\n  TCP    127.0.0.1:40571        127.0.0.1:52010        ESTABLISHED     4321\r\n";
+        assert!(windows_netstat_matches_listener(
+            zh_cn,
+            "127.0.0.1:40571",
+            4321
+        ));
+        assert!(!windows_netstat_matches_listener(
+            zh_cn,
+            "127.0.0.1:40571",
+            9999
+        ));
+        let established_only =
+            "  TCP    127.0.0.1:40571        127.0.0.1:52010        TIME_WAIT       4321\n";
+        assert!(!windows_netstat_matches_listener(
+            established_only,
+            "127.0.0.1:40571",
+            4321
+        ));
     }
 
     #[test]

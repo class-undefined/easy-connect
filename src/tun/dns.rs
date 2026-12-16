@@ -189,11 +189,55 @@ impl DnsProxy {
         routes: SharedRoutes,
     ) -> Result<Self> {
         #[cfg(target_os = "macos")]
-        let port = 0;
+        let (udp, tcp) = {
+            let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+            let tcp = TcpListener::bind(udp.local_addr()?).await?;
+            (udp, tcp)
+        };
         #[cfg(target_os = "windows")]
-        let port = 53;
-        let udp = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await?);
-        let tcp = TcpListener::bind(udp.local_addr()?).await?;
+        let (udp, tcp) = {
+            // Windows NRPT only accepts port 53, which other tools (Clash, WSL/ICS,
+            // AdGuard, Tailscale) often bind on 127.0.0.1. Fall back across dedicated
+            // 127.0.53.x loopback addresses before failing.
+            let candidates = [
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::new(127, 0, 53, 1),
+                Ipv4Addr::new(127, 0, 53, 2),
+                Ipv4Addr::new(127, 0, 53, 3),
+                Ipv4Addr::new(127, 0, 53, 4),
+                Ipv4Addr::new(127, 0, 53, 5),
+                Ipv4Addr::new(127, 0, 53, 6),
+                Ipv4Addr::new(127, 0, 53, 7),
+                Ipv4Addr::new(127, 0, 53, 8),
+            ];
+            let mut bound = None;
+            let mut last_error = None;
+            for ip in candidates {
+                match UdpSocket::bind((ip, 53)).await {
+                    Ok(udp) => match TcpListener::bind((ip, 53)).await {
+                        Ok(tcp) => {
+                            bound = Some((Arc::new(udp), tcp));
+                            break;
+                        }
+                        Err(error) => last_error = Some(error),
+                    },
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            match bound {
+                Some(pair) => pair,
+                None => {
+                    let error = last_error.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "loopback port 53 unavailable",
+                        )
+                    });
+                    return Err(error)
+                        .context("无法监听本地 53 端口（可能被 Clash/WSL/系统 DNS 代理占用）");
+                }
+            }
+        };
         Ok(Self {
             udp,
             tcp,
@@ -205,6 +249,12 @@ impl DnsProxy {
                 routes,
             }),
         })
+    }
+    pub fn bind_ip(&self) -> Result<Ipv4Addr> {
+        match self.udp.local_addr()?.ip() {
+            std::net::IpAddr::V4(ip) => Ok(ip),
+            _ => bail!("DNS proxy must bind to an IPv4 loopback address"),
+        }
     }
     pub fn port(&self) -> Result<u16> {
         Ok(self.udp.local_addr()?.port())
@@ -261,13 +311,18 @@ mod platform {
         key: String,
     }
     impl SplitDns {
-        pub fn install(interface: &str, port: u16, domains: &[String]) -> Result<Self> {
+        pub fn install(
+            interface: &str,
+            bind_ip: Ipv4Addr,
+            port: u16,
+            domains: &[String],
+        ) -> Result<Self> {
             let store = SCDynamicStoreBuilder::new("easy-connect split DNS").build();
             let key = format!(
                 "State:/Network/Service/easy-connect-{}-{interface}/DNS",
                 std::process::id()
             );
-            let addresses = CFArray::from_CFTypes(&[CFString::new("127.0.0.1")]);
+            let addresses = CFArray::from_CFTypes(&[CFString::new(&bind_ip.to_string())]);
             let matches = CFArray::from_CFTypes(
                 &domains.iter().map(|d| CFString::new(d)).collect::<Vec<_>>(),
             );

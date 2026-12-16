@@ -64,7 +64,12 @@ fn resource_name(entry: &ResourceEntry) -> &str {
     }
 }
 
-pub(super) fn catalog(catalog: &ResourceCatalog) -> Div {
+pub(super) fn catalog(
+    catalog: &ResourceCatalog,
+    copied_host: Option<&str>,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    let mut card_index = 0_usize;
     div()
         .w_full()
         .flex()
@@ -99,8 +104,14 @@ pub(super) fn catalog(catalog: &ResourceCatalog) -> Div {
                         .child(format!("{} · {}", section.name, section.entries.len())),
                 )
                 .children(section.entries.into_iter().map(|entry| {
+                    let index = card_index;
+                    card_index += 1;
                     let is_default =
                         !entry.id.is_empty() && entry.id == catalog.default_resource_id;
+                    let host_copy = (!entry.host.is_empty()).then(|| entry.host.clone());
+                    let is_copied = host_copy
+                        .as_deref()
+                        .is_some_and(|host| copied_host == Some(host));
                     div()
                         .w_full()
                         .p(px(10.))
@@ -135,11 +146,46 @@ pub(super) fn catalog(catalog: &ResourceCatalog) -> Div {
                         )
                         .child(
                             div()
-                                .text_color(rgb(0x91a2b4))
-                                .child(if entry.host.is_empty() {
-                                    "地址：服务器未提供".into()
-                                } else {
-                                    format!("地址：{}", entry.host)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w_0().text_color(rgb(0x91a2b4)).child(
+                                    if entry.host.is_empty() {
+                                        "地址：服务器未提供".into()
+                                    } else {
+                                        format!("地址：{}", entry.host)
+                                    },
+                                ))
+                                .when_some(host_copy, |s, host| {
+                                    s.child(
+                                        div()
+                                            .id(("copy-resource", index))
+                                            .flex_shrink_0()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .border_1()
+                                            .border_color(rgb(if is_copied {
+                                                0x72cfa7
+                                            } else {
+                                                0x303e4e
+                                            }))
+                                            .bg(rgb(0x202c39))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(if is_copied {
+                                                0x72cfa7
+                                            } else {
+                                                0xb8cad8
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgb(0x304458)).border_color(rgb(0x5b829d))
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.copy_resource_host(host.clone(), cx);
+                                            }))
+                                            .child(if is_copied { "已复制" } else { "复制" }),
+                                    )
                                 }),
                         )
                         .when(!entry.port.is_empty(), |s| {

@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, RecvTimeoutError, Sender},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Readiness {
@@ -29,19 +32,30 @@ pub(super) struct Live {
     pub quitting: bool,
     pub quit_ready: bool,
     pub replacement_password: Option<Zeroizing<String>>,
+    pub revision: u64,
     pending: Option<Phase>,
 }
 impl Live {
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
     fn observe_status(&mut self, result: Result<Status>) {
         match result {
             Ok(status) if current_version(&status) => {
+                let changed = self.status.as_ref() != Some(&status)
+                    || self.readiness != Readiness::Ready
+                    || (self.readiness == Readiness::Failed && self.notice.is_some());
                 self.status = Some(status);
                 if self.readiness == Readiness::Failed {
                     self.notice = None;
                 }
                 self.readiness = Readiness::Ready;
+                if changed {
+                    self.bump();
+                }
             }
             result => {
+                let changed = self.status.is_some() || self.readiness == Readiness::Ready;
                 self.status = None;
                 if self.readiness == Readiness::Ready {
                     self.readiness = Readiness::Failed;
@@ -54,6 +68,9 @@ impl Live {
                             format!("无法连接后台服务：{error:#}；请点击重试检查连接环境")
                         }
                     });
+                }
+                if changed {
+                    self.bump();
                 }
             }
         }
@@ -99,11 +116,51 @@ impl Live {
                 .as_ref()
                 .is_some_and(|s| s.reconnect_attempt > 0)
     }
+    pub(super) fn waiting_challenge(&self) -> bool {
+        self.phase() == Some(Phase::Connecting)
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.auth_challenge.is_some())
+    }
     pub(super) fn loading(&self) -> bool {
         self.busy
             || self.quitting
             || matches!(self.readiness, Readiness::Preparing | Readiness::Updating)
-            || matches!(self.phase(), Some(Phase::Connecting | Phase::Stopping))
+            || (matches!(self.phase(), Some(Phase::Connecting | Phase::Stopping))
+                && !self.waiting_challenge())
+    }
+    pub(super) fn connecting_summary(&self) -> String {
+        if let Some(status) = &self.status {
+            if status.reconnect_attempt > 0 {
+                return format!("正在自动重连（第 {} 次）…", status.reconnect_attempt);
+            }
+            if status.resources > 0 {
+                return format!("已加载 {} 项资源，正在建立隧道…", status.resources);
+            }
+        }
+        "正在认证并建立安全隧道…".into()
+    }
+    pub(super) fn last_failure_detail(&self) -> Option<String> {
+        if self.phase() != Some(Phase::Failed) {
+            return None;
+        }
+        let logs = &self.status.as_ref()?.logs;
+        logs.iter().rev().find_map(|entry| {
+            let text = strip_log_timestamp(entry).trim();
+            if text.is_empty()
+                || text.starts_with("自动重连已停止")
+                || text.starts_with("Loaded ")
+                || text.starts_with("Restored ")
+            {
+                return None;
+            }
+            let text = text
+                .split_once(ec_compat::password::POLICY_MARKER)
+                .map_or(text, |(head, _)| head.trim());
+            let text = text.strip_prefix("Error: ").unwrap_or(text).trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
     }
 
     fn finish_action(
@@ -120,6 +177,17 @@ impl Live {
             self.busy = false;
             self.notice = result.err().map(|e| format!("{e:#}"));
         }
+        self.bump();
+    }
+}
+
+fn strip_log_timestamp(line: &str) -> &str {
+    if line.starts_with('[')
+        && let Some((_, rest)) = line.split_once("] ")
+    {
+        rest
+    } else {
+        line
     }
 }
 
@@ -132,9 +200,11 @@ enum Command {
 pub(super) struct Controller {
     pub live: Arc<Mutex<Live>>,
     commands: Sender<Command>,
+    cancel_connecting: Arc<AtomicBool>,
 }
 
 const POLL: Duration = Duration::from_millis(750);
+const FAST_POLL: Duration = Duration::from_millis(80);
 const RETRY: Duration = Duration::from_millis(250);
 const WAIT_ATTEMPTS: usize = 120;
 const SERVICE_GRACE: Duration = Duration::from_secs(2);
@@ -162,7 +232,19 @@ impl ServiceSetup {
                 repair,
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let installed_version = match service::installed_windows_version() {
+                Ok(version) => version,
+                Err(_) if repair => None,
+                Err(error) => return Err(error),
+            };
+            Ok(Self {
+                installed_version,
+                repair,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = repair;
             Ok(Self::default())
@@ -194,17 +276,26 @@ impl Controller {
             }
         }));
         let (commands, receiver) = mpsc::channel();
+        let cancel_connecting = Arc::new(AtomicBool::new(false));
         let state = live.clone();
         std::thread::spawn(move || {
             if native {
                 prepare(&state, false);
             }
             loop {
-                match receiver.recv_timeout(POLL) {
+                let interval = if native
+                    && state.lock().is_ok_and(|live| {
+                        matches!(live.phase(), Some(Phase::Connecting | Phase::Stopping))
+                    }) {
+                    FAST_POLL
+                } else {
+                    POLL
+                };
+                match receiver.recv_timeout(interval) {
                     Ok(Command::Action { pending, work }) => {
                         let result = work();
                         let status = if native {
-                            service::request(Request::Status).ok()
+                            service::request(Request::Poll).ok()
                         } else {
                             Some(Status::default())
                         };
@@ -242,6 +333,7 @@ impl Controller {
                                     }
                                 )
                             });
+                            live.bump();
                         }
                         if state.lock().is_ok_and(|s| s.quit_ready) {
                             break;
@@ -249,7 +341,7 @@ impl Controller {
                     }
                     Err(RecvTimeoutError::Timeout) if !native => {}
                     Err(RecvTimeoutError::Timeout) => {
-                        let status = service::request(Request::Status);
+                        let status = service::request(Request::Poll);
                         if let Ok(mut live) = state.lock() {
                             // Polling may recover readiness, but must never
                             // launch an installer or repeat an elevation prompt.
@@ -260,14 +352,27 @@ impl Controller {
                 }
             }
         });
-        Self { live, commands }
+        Self {
+            live,
+            commands,
+            cancel_connecting,
+        }
     }
 
     pub(super) fn action(&self, work: impl FnOnce() -> Result<()> + Send + 'static) -> bool {
         self.submit(None, work)
     }
+    #[cfg(test)]
     pub(super) fn connect(&self, work: impl FnOnce() -> Result<()> + Send + 'static) -> bool {
-        self.submit(Some(Phase::Connecting), work)
+        self.connect_cancellable(move |_| work())
+    }
+    pub(super) fn connect_cancellable(
+        &self,
+        work: impl FnOnce(Arc<AtomicBool>) -> Result<()> + Send + 'static,
+    ) -> bool {
+        self.cancel_connecting.store(false, Ordering::Release);
+        let cancelled = self.cancel_connecting.clone();
+        self.submit(Some(Phase::Connecting), move || work(cancelled))
     }
     fn submit(
         &self,
@@ -289,6 +394,7 @@ impl Controller {
         live.busy = true;
         live.pending = pending;
         live.notice = None;
+        live.bump();
         if self
             .commands
             .send(Command::Action {
@@ -300,15 +406,32 @@ impl Controller {
             live.busy = false;
             live.pending = None;
             live.notice = Some("后台任务已停止，请重新打开应用".into());
+            live.bump();
             return false;
         }
         true
     }
     pub(super) fn disconnect(&self) {
+        self.cancel_connecting.store(true, Ordering::Release);
         self.submit(Some(Phase::Stopping), || {
             service::request(Request::Disconnect)?;
             Ok(())
         });
+    }
+    pub(super) fn submit_challenge(&self, id: u64, code: Zeroizing<String>) -> bool {
+        self.action(move || {
+            service::request(Request::SubmitChallenge {
+                id,
+                code: code.to_string(),
+            })?;
+            Ok(())
+        })
+    }
+    pub(super) fn refresh_challenge(&self, id: u64) -> bool {
+        self.action(move || {
+            service::request(Request::RefreshChallenge { id })?;
+            Ok(())
+        })
     }
     pub(super) fn retry(&self) {
         if let Ok(mut live) = self.live.lock()
@@ -318,6 +441,7 @@ impl Controller {
         {
             live.readiness = Readiness::Preparing;
             live.notice = None;
+            live.bump();
             let _ = self.commands.send(Command::Prepare);
         }
     }
@@ -335,11 +459,13 @@ impl Controller {
             && !live.quitting
         {
             live.quitting = true;
+            live.bump();
             if self.commands.send(Command::Quit(install)).is_ok() {
                 return true;
             }
             live.quitting = false;
             live.notice = Some("后台任务已停止，请重新打开应用".into());
+            live.bump();
         }
         false
     }
@@ -367,6 +493,7 @@ fn prepare(live: &Arc<Mutex<Live>>, repair: bool) {
         state.readiness = Readiness::Preparing;
         state.status = None;
         state.notice = None;
+        state.bump();
     }
     let result = ServiceSetup::for_launch(repair).and_then(|setup| {
         ensure_service(
@@ -379,6 +506,7 @@ fn prepare(live: &Arc<Mutex<Live>>, repair: bool) {
             |readiness| {
                 if let Ok(mut state) = live.lock() {
                     state.readiness = readiness;
+                    state.bump();
                 }
             },
             setup,
@@ -396,6 +524,7 @@ fn prepare(live: &Arc<Mutex<Live>>, repair: bool) {
                 state.notice = Some(format!("连接环境准备失败：{error:#}"));
             }
         }
+        state.bump();
     }
 }
 fn disconnect_and_wait(
@@ -494,6 +623,55 @@ fn ensure_service_with_clock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_detail_extracts_last_actionable_log_line_and_strips_timestamp() {
+        let mut live = Live {
+            readiness: Readiness::Ready,
+            status: Some(Status {
+                phase: Phase::Failed,
+                logs: std::collections::VecDeque::from([
+                    "[2026-12-16 21:00:01] Error: 用户名或密码错误（错误码 20004）".into(),
+                    "[2026-12-16 21:00:01] 自动重连已停止，请查看失败原因后手动连接。".into(),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            live.last_failure_detail().as_deref(),
+            Some("用户名或密码错误（错误码 20004）")
+        );
+        let initial_rev = live.revision;
+        live.observe_status(Ok(live.status.clone().unwrap()));
+        assert_eq!(live.revision, initial_rev);
+    }
+
+    #[test]
+    fn waiting_challenge_keeps_cancel_available_without_spinning() {
+        let live = Live {
+            readiness: Readiness::Ready,
+            status: Some(Status {
+                phase: Phase::Connecting,
+                auth_challenge: Some(crate::service::AuthChallengeInfo {
+                    id: 1,
+                    kind: ec_compat::auth::AuthChallengeKind::GraphicCaptcha,
+                    prompt: None,
+                    error: None,
+                    can_refresh: true,
+                    cooldown_seconds: None,
+                    image_base64: None,
+                    image_format: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(live.waiting_challenge());
+        assert!(!live.loading());
+        assert!(live.can_disconnect());
+        assert!(!live.can_connect());
+    }
 
     #[test]
     fn background_reconnect_exposes_a_cancel_action_while_waiting() {
@@ -632,6 +810,7 @@ mod tests {
                 ..Default::default()
             })),
             commands,
+            cancel_connecting: Arc::new(AtomicBool::new(false)),
         };
         {
             let mut live = controller.live.lock().unwrap();
@@ -710,6 +889,7 @@ mod tests {
                 ..Default::default()
             })),
             commands,
+            cancel_connecting: Arc::new(AtomicBool::new(false)),
         };
         assert!(controller.connect(|| Ok(())));
         assert!(!controller.connect(|| panic!("duplicate connection")));
@@ -736,9 +916,11 @@ mod tests {
                 ..Default::default()
             })),
             commands,
+            cancel_connecting: Arc::new(AtomicBool::new(false)),
         };
         assert!(controller.connect(|| Ok(())));
         controller.disconnect();
+        assert!(controller.cancel_connecting.load(Ordering::Acquire));
         controller.disconnect();
         assert!(matches!(
             receiver.try_recv(),
