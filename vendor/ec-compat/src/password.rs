@@ -1,8 +1,8 @@
 //! Password policy compatibility derived from the official 7.6.7 portal flow.
 use crate::{
     Error, Result,
-    auth::{AuthState, auth_summary},
-    engine::session::authenticate_http,
+    auth::{AuthChallenge, AuthChallengeResponse, AuthState, auth_summary},
+    engine::session::{authenticate_http_interactive, reject_interactive_challenge},
     xml::{first_descendant_text, parse_xml},
 };
 use reqwest::Method;
@@ -58,6 +58,30 @@ impl PasswordPolicy {
             serde_json::to_string(self).expect("numeric policy fields serialize")
         )
     }
+    pub fn requirements(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        if self.mask & 1 != 0 && self.min_length > 0 {
+            items.push(format!("密码至少 {} 位", self.min_length));
+        }
+        if self.mask & 8 != 0 {
+            items.push("密码不能包含用户名".into());
+        }
+        if self.mask & 32 != 0 {
+            if self.mask & 64 != 0 {
+                items.push("密码必须包含数字".into());
+            }
+            if self.mask & 128 != 0 {
+                items.push("密码必须包含字母".into());
+            }
+            if self.mask & 256 != 0 {
+                items.push("密码必须包含 !@#$%^&*() 中的特殊字符".into());
+            }
+        }
+        if self.mask & 512 != 0 {
+            items.push("新密码不能与旧密码相同".into());
+        }
+        items
+    }
     pub fn validate(&self, username: &str, old: &str, new: &str) -> Result<()> {
         let mut errors = Vec::new();
         if new.is_empty() {
@@ -93,22 +117,49 @@ impl PasswordPolicy {
 
 /// Uses a short-lived authenticated HTTPS session, never a tunnel or a password in a URL.
 pub fn change_password(config: &Value, username: &str, old: &str, new: &str) -> Result<()> {
+    change_password_interactive(config, username, old, new, reject_interactive_challenge)
+}
+
+/// Interactive password change that supports gateway login challenges (graphic CAPTCHA,
+/// SMS OTP, TOTP token, and RADIUS challenge) before submitting the new password.
+pub fn change_password_interactive<F>(
+    config: &Value,
+    username: &str,
+    old: &str,
+    new: &str,
+    on_challenge: F,
+) -> Result<()>
+where
+    F: FnMut(&AuthChallenge) -> Result<AuthChallengeResponse>,
+{
     if username.is_empty() || old.is_empty() || new.is_empty() {
         return Err(Error("账号、当前密码和新密码不能为空".into()));
     }
-    let (http, login) = authenticate_http(config, username, old)?;
-    let result = submit_change(&login, username, old, new, |stage, path, method, form| {
-        http.request(stage, path, method, form)
-            .map(|(data, _, _)| data)
-    });
+    let outcome = authenticate_http_interactive(config, username, old, on_challenge)?;
+    let result = submit_change(
+        &outcome.login,
+        outcome.password_policy.as_ref(),
+        username,
+        old,
+        new,
+        |stage, path, method, form| {
+            outcome
+                .http
+                .request(stage, path, method, form)
+                .map(|(data, _, _)| data)
+        },
+    );
     // A successful password change must not be reported as a failure if logout fails.
     if let Some(path) = config["endpoints"]["logout"].as_str() {
-        let _ = http.request("password change logout", path, Method::GET, None);
+        let _ = outcome
+            .http
+            .request("password change logout", path, Method::GET, None);
     }
     result
 }
 fn submit_change(
     login: &[u8],
+    observed_policy: Option<&PasswordPolicy>,
     username: &str,
     old: &str,
     new: &str,
@@ -143,7 +194,8 @@ fn submit_change(
         remaining_days: None,
     };
     policy.validate(username, old, new)?;
-    let forced = PasswordPolicy::from_login(login)?.is_some_and(|p| p.required());
+    let forced = observed_policy.is_some_and(PasswordPolicy::required)
+        || PasswordPolicy::from_login(login)?.is_some_and(|p| p.required());
     let mut form = BTreeMap::from([
         (
             "pripsw".into(),
@@ -241,6 +293,7 @@ mod tests {
         assert!(policy.validate("alice", "Oldpass1!", "Strong2!").is_ok());
         assert!(policy.validate("alice", "Oldpass1!", "alice123!").is_err());
         assert!(policy.validate("alice", "Oldpass1!", "Oldpass1!").is_err());
+        assert_eq!(policy.requirements().len(), 6);
         assert!(
             change_result(
                 b"<Auth><ErrorCode>1</ErrorCode><PswMask>512</PswMask></Auth>",
@@ -266,7 +319,7 @@ mod tests {
     fn forced_change_posts_only_after_authenticated_account_policy() {
         let login = b"<Auth><ErrorCode>1</ErrorCode><pwpErrorCode>2</pwpErrorCode></Auth>";
         let mut calls = 0;
-        submit_change(login,"alice","Oldpass1!","Strong2!", |_,path,method,form| {
+        submit_change(login, None, "alice","Oldpass1!","Strong2!", |_,path,method,form| {
             calls+=1;
             if calls==1 {
                 assert_eq!(path,"/por/perinfo.csp"); assert_eq!(method,Method::GET); assert!(form.is_none());
@@ -278,9 +331,31 @@ mod tests {
             }
         }).unwrap();
         assert_eq!(calls, 2);
+        let observed = PasswordPolicy {
+            mask: 2,
+            min_length: 8,
+            remaining_days: Some(0),
+        };
+        submit_change(
+            b"<Auth><ErrorCode>1</ErrorCode></Auth>",
+            Some(&observed),
+            "alice",
+            "Oldpass1!",
+            "Strong2!",
+            |_, path, _, form| {
+                if path == "/por/perinfo.csp" {
+                    Ok(b"<Auth><ErrorCode>1</ErrorCode><ALL_ENABLE_PWP>737</ALL_ENABLE_PWP><MINLEN>8</MINLEN><CSRF_RAND_CODE>synthetic-csrf</CSRF_RAND_CODE></Auth>".to_vec())
+                } else {
+                    assert_eq!(form.unwrap()["pripsw"], "");
+                    Ok(b"<Auth><ErrorCode>1</ErrorCode></Auth>".to_vec())
+                }
+            },
+        )
+        .unwrap();
         assert!(
             submit_change(
                 b"<Auth><ErrorCode>20004</ErrorCode></Auth>",
+                None,
                 "alice",
                 "old",
                 "new",

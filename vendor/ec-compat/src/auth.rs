@@ -287,14 +287,15 @@ pub fn sanitize_challenge_prompt(raw: &str) -> Option<String> {
 }
 
 pub fn classify_auth(error_code: i64, next_service: &str) -> AuthState {
-    if error_code == 20029 {
+    let normalized = if error_code == 20021 { 1 } else { error_code };
+    if normalized == 20029 {
         return AuthState::CaptchaRequired;
     }
-    if !matches!(error_code, 1 | 2) {
+    if !matches!(normalized, 1 | 2) {
         return AuthState::Failed;
     }
     if next_service.is_empty() {
-        return if error_code == 1 {
+        return if normalized == 1 {
             AuthState::Authenticated
         } else {
             AuthState::SecondaryUnknown
@@ -418,6 +419,8 @@ mod tests {
     #[test]
     fn state_transitions_fail_closed() {
         assert_eq!(classify_auth(1, ""), AuthState::Authenticated);
+        assert_eq!(classify_auth(20021, ""), AuthState::Authenticated);
+        assert_eq!(classify_auth(20021, "auth/sms"), AuthState::SmsRequired);
         assert_eq!(classify_auth(2, "auth/sms"), AuthState::SmsRequired);
         assert_eq!(
             classify_auth(2, "auth/future-method"),

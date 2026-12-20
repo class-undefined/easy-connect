@@ -1136,7 +1136,27 @@ pub async fn run() -> Result<()> {
                 if new.as_str() != confirm.as_str() {
                     bail!("两次输入的新密码不一致");
                 }
-                ec_compat::password::change_password(&config, &username, &old, &new)?;
+                let mut seq = 0_u64;
+                ec_compat::password::change_password_interactive(
+                    &config,
+                    &username,
+                    &old,
+                    &new,
+                    |challenge: &AuthChallenge| {
+                        seq = seq.saturating_add(1);
+                        let image = (!challenge.image_bytes.is_empty())
+                            .then_some((challenge.image_bytes.as_slice(), challenge.image_format));
+                        prompt_challenge_terminal(
+                            challenge.kind,
+                            challenge.prompt.as_deref(),
+                            challenge.error.as_deref(),
+                            challenge.can_refresh,
+                            image,
+                            seq,
+                        )
+                        .map_err(|error| ec_compat::Error(format!("{error:#}")))
+                    },
+                )?;
                 println!("密码已更新，请使用新密码重新连接。");
                 Ok(())
             })

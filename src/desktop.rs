@@ -299,6 +299,9 @@ struct Desktop {
     log_window: Option<AnyWindowHandle>,
     about_window: Option<AnyWindowHandle>,
     password_window: Option<AnyWindowHandle>,
+    password_view: Option<gpui::WeakEntity<password::PasswordView>>,
+    password_prompt_handled: bool,
+    password_cleared_log_seq: Option<u64>,
     logs_item: MenuItem,
     about_item: MenuItem,
     updates_item: MenuItem,
@@ -485,6 +488,9 @@ impl Desktop {
             log_window: None,
             about_window: None,
             password_window: None,
+            password_view: None,
+            password_prompt_handled: false,
+            password_cleared_log_seq: None,
             logs_item,
             about_item,
             updates_item,
@@ -575,19 +581,25 @@ impl Desktop {
             None => {}
         }
 
-        let changed = self
-            .controller
-            .live
-            .lock()
-            .ok()
-            .and_then(|mut s| s.replacement_password.take());
-        if let Some(secret) = changed {
+        let changed = self.controller.live.lock().ok().and_then(|mut s| {
+            let secret = s.replacement_password.take()?;
+            let log_seq = s.status.as_ref().map(|st| st.log_seq).unwrap_or(0);
+            Some((secret, log_seq))
+        });
+        if let Some((secret, log_seq)) = changed {
             dirty = true;
+            self.password_prompt_handled = true;
+            self.password_cleared_log_seq = Some(log_seq);
             self.password
                 .update(cx, |s, cx| s.set_value(secret.to_string(), window, cx));
+            self.password_view = None;
             if let Some(handle) = self.password_window.take() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
+            cx.activate(true);
+            #[cfg(target_os = "windows")]
+            show_window(window, true);
+            window.activate_window();
         }
 
         if updates::install_if_ready(&self.updates, &self.controller) {
@@ -641,6 +653,7 @@ impl Desktop {
             reconnecting,
             waiting_challenge,
             active_challenge,
+            forced_policy,
             log_fingerprint,
         ) = self
             .controller
@@ -652,6 +665,7 @@ impl Desktop {
                     .as_ref()
                     .filter(|_| s.phase() == Some(Phase::Connecting))
                     .and_then(|st| st.auth_challenge.clone());
+                let forced_policy = s.forced_password_policy();
                 let logs = s
                     .status
                     .as_ref()
@@ -664,6 +678,7 @@ impl Desktop {
                     s.reconnecting(),
                     s.waiting_challenge(),
                     challenge,
+                    forced_policy,
                     logs,
                 )
             })
@@ -672,13 +687,29 @@ impl Desktop {
             self.last_live_revision = live_revision;
             dirty = true;
         }
+        if matches!(phase, Some(Phase::Connecting | Phase::Connected)) {
+            self.password_cleared_log_seq = None;
+        }
+        if should_auto_open_password(
+            self.tailscale_client,
+            phase,
+            forced_policy.as_ref(),
+            &mut self.password_prompt_handled,
+            self.password_cleared_log_seq,
+            log_fingerprint.0,
+        ) {
+            dirty = true;
+            self.open_password(forced_policy, cx);
+        }
         if let Some(challenge) = active_challenge {
             if self.active_challenge_id != Some(challenge.id) {
                 self.active_challenge_id = Some(challenge.id);
                 self.challenge_image = gpui_image_from_challenge(&challenge);
                 self.challenge_error = None;
-                self.challenge_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.challenge_input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.focus(window, cx);
+                });
                 dirty = true;
                 cx.activate(true);
                 #[cfg(target_os = "windows")]
@@ -872,6 +903,8 @@ impl Desktop {
         });
         if accepted {
             self.last_phase = Some(Phase::Connecting);
+            self.password_prompt_handled = false;
+            self.password_cleared_log_seq = None;
         }
         self.password.update(cx, |s, cx| {
             if accepted && !self.remember {
@@ -1105,7 +1138,15 @@ impl Desktop {
             }
             MenuCommand::Logs => self.open_logs(cx),
             MenuCommand::About => self.open_about(cx),
-            MenuCommand::Password => self.open_password(cx),
+            MenuCommand::Password => {
+                let policy = self
+                    .controller
+                    .live
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.forced_password_policy());
+                self.open_password(policy, cx);
+            }
             MenuCommand::Quit => {
                 self.startup_pending = false;
                 self.controller.quit();
@@ -1147,6 +1188,37 @@ impl Desktop {
             }
         }
     }
+}
+
+fn should_auto_open_password(
+    tailscale_client: bool,
+    phase: Option<Phase>,
+    forced_policy: Option<&ec_compat::password::PasswordPolicy>,
+    handled: &mut bool,
+    cleared_log_seq: Option<u64>,
+    current_log_seq: u64,
+) -> bool {
+    if tailscale_client {
+        return false;
+    }
+    if matches!(phase, Some(Phase::Connecting | Phase::Connected)) {
+        *handled = false;
+        return false;
+    }
+    if phase != Some(Phase::Failed) {
+        return false;
+    }
+    if cleared_log_seq == Some(current_log_seq) {
+        return false;
+    }
+    let Some(policy) = forced_policy else {
+        return false;
+    };
+    if !policy.required() || *handled {
+        return false;
+    }
+    *handled = true;
+    true
 }
 
 fn gpui_image_from_challenge(challenge: &AuthChallengeInfo) -> Option<Arc<Image>> {
@@ -1582,14 +1654,23 @@ impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.controller.live.lock().ok();
         let status = live.as_ref().and_then(|s| s.status.clone());
-        let policy = status.as_ref().and_then(|s| {
-            s.password_policy.clone().or_else(|| {
-                s.logs
-                    .iter()
-                    .rev()
-                    .find_map(|line| ec_compat::password::PasswordPolicy::from_log(line))
+        let policy_suppressed = status
+            .as_ref()
+            .is_some_and(|s| self.password_cleared_log_seq == Some(s.log_seq));
+        let policy = (!policy_suppressed)
+            .then(|| {
+                status.as_ref().and_then(|s| {
+                    s.password_policy.clone().or_else(|| {
+                        s.logs
+                            .iter()
+                            .rev()
+                            .find_map(|line| ec_compat::password::PasswordPolicy::from_log(line))
+                    })
+                })
             })
-        });
+            .flatten();
+        let forced_policy = policy.as_ref().filter(|p| p.required()).cloned();
+        let reminder_policy = policy.as_ref().filter(|p| !p.required()).cloned();
         let readiness = live.as_ref().map(|s| s.readiness).unwrap_or_default();
         let phase = live.as_ref().and_then(|s| s.phase());
         let can_connect = live.as_ref().is_some_and(|s| s.can_connect());
@@ -1613,10 +1694,13 @@ impl Render for Desktop {
             .as_ref()
             .filter(|s| s.phase() == Some(Phase::Connecting) && !s.waiting_challenge())
             .map(|s| s.connecting_summary());
-        let failure_detail = live
-            .as_ref()
-            .filter(|s| s.notice.is_none())
-            .and_then(|s| s.last_failure_detail());
+        let failure_detail = (!policy_suppressed)
+            .then(|| {
+                live.as_ref()
+                    .filter(|s| s.notice.is_none())
+                    .and_then(|s| s.last_failure_detail())
+            })
+            .flatten();
         drop(live);
         let active_challenge = status
             .as_ref()
@@ -2065,13 +2149,15 @@ impl Render for Desktop {
                                         && session_end.is_none()
                                         && active_challenge.is_none(),
                                     |s| {
-                                        s.when_some(failure_detail, |s, detail| {
+                                        if let Some(policy) = forced_policy.clone() {
+                                            let open_policy = policy.clone();
                                             s.child(
                                                 div()
+                                                    .id("forced-password-policy")
                                                     .p(px(10.))
                                                     .border_1()
-                                                    .border_color(rgb(0x7c3438))
-                                                    .bg(rgb(0x2c181a))
+                                                    .border_color(rgb(0x725734))
+                                                    .bg(rgb(0x30271e))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -2080,17 +2166,79 @@ impl Render for Desktop {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .text_color(rgb(0xfca5a5))
-                                                            .child(detail),
+                                                            .text_color(rgb(0xe1ad68))
+                                                            .child(policy.message()),
                                                     )
                                                     .child(
-                                                        button("failure-open-logs", "查看日志", false)
-                                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                                view.open_logs(cx);
-                                                            })),
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                button(
+                                                                    "change-password",
+                                                                    "修改密码",
+                                                                    true,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |view, _, _, cx| {
+                                                                        view.open_password(
+                                                                            Some(
+                                                                                open_policy.clone(),
+                                                                            ),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                button(
+                                                                    "failure-open-logs",
+                                                                    "日志",
+                                                                    false,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |view, _, _, cx| {
+                                                                        view.open_logs(cx);
+                                                                    },
+                                                                )),
+                                                            ),
                                                     ),
                                             )
-                                        })
+                                        } else {
+                                            s.when_some(failure_detail, |s, detail| {
+                                                s.child(
+                                                    div()
+                                                        .p(px(10.))
+                                                        .border_1()
+                                                        .border_color(rgb(0x7c3438))
+                                                        .bg(rgb(0x2c181a))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_color(rgb(0xfca5a5))
+                                                                .child(detail),
+                                                        )
+                                                        .child(
+                                                            button(
+                                                                "failure-open-logs",
+                                                                "查看日志",
+                                                                false,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |view, _, _, cx| {
+                                                                    view.open_logs(cx);
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                            })
+                                        }
                                     },
                                 )
                                 .when(active_challenge.is_none(), |s| {
@@ -2126,18 +2274,23 @@ impl Render for Desktop {
                                     s.child(div().text_color(rgb(0x91a2b4)).child("使用已部署的 Tailscale 子网出口；请先安装并登录 Tailscale。"))
                                       .when_some(self.tailscale_summary.clone(),|s,summary|s.child(format!("最近检查：{} 个在线出口，{} 条已批准 IPv4 路由",summary.routers,summary.routes)))
                                 })
-                                .when_some(policy, |s, policy| {
+                                .when_some(reminder_policy, |s, policy| {
+                                    let open_policy = policy.clone();
                                     s.child(
                                         div()
                                             .flex()
-                                            .flex_col()
+                                            .items_center()
+                                            .justify_between()
                                             .gap(px(8.))
                                             .text_color(rgb(0xe1ad68))
                                             .child(policy.message())
                                             .child(
-                                                button("change-password", "修改密码", true)
-                                                    .on_click(cx.listener(|view, _, _, cx| {
-                                                        view.open_password(cx)
+                                                button("reminder-change-password", "修改密码", true)
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.open_password(
+                                                            Some(open_policy.clone()),
+                                                            cx,
+                                                        );
                                                     })),
                                             ),
                                     )
@@ -2207,7 +2360,7 @@ impl Render for Desktop {
                                                     false,
                                                 )
                                                 .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.open_password(cx)
+                                                    view.open_password(None, cx);
                                                 })),
                                             )
                                             .child(
@@ -2418,6 +2571,84 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_password_policy_auto_opens_once_per_attempt_and_resets_on_reconnect() {
+        let expired = ec_compat::password::PasswordPolicy {
+            mask: 2,
+            min_length: 6,
+            remaining_days: Some(0),
+        };
+        let reminder = ec_compat::password::PasswordPolicy {
+            mask: 4,
+            min_length: 6,
+            remaining_days: Some(5),
+        };
+        let mut handled = false;
+        assert!(!should_auto_open_password(
+            false,
+            Some(Phase::Failed),
+            Some(&reminder),
+            &mut handled,
+            None,
+            10
+        ));
+        assert!(!handled);
+        assert!(should_auto_open_password(
+            false,
+            Some(Phase::Failed),
+            Some(&expired),
+            &mut handled,
+            None,
+            10
+        ));
+        assert!(handled);
+        // Subsequent ticks for the same failed attempt must not reopen a closed window.
+        assert!(!should_auto_open_password(
+            false,
+            Some(Phase::Failed),
+            Some(&expired),
+            &mut handled,
+            None,
+            10
+        ));
+        // Starting a new connection resets the latch so another forced failure pops up again.
+        assert!(!should_auto_open_password(
+            false,
+            Some(Phase::Connecting),
+            None,
+            &mut handled,
+            None,
+            11
+        ));
+        assert!(!handled);
+        // After a successful password change clears this log_seq, do not re-trigger.
+        assert!(!should_auto_open_password(
+            false,
+            Some(Phase::Failed),
+            Some(&expired),
+            &mut handled,
+            Some(12),
+            12
+        ));
+        assert!(should_auto_open_password(
+            false,
+            Some(Phase::Failed),
+            Some(&expired),
+            &mut handled,
+            Some(12),
+            13
+        ));
+        assert!(!should_auto_open_password(
+            true,
+            Some(Phase::Failed),
+            Some(&expired),
+            &mut false,
+            None,
+            14
+        ));
+    }
+
     #[test]
     fn captcha_challenge_decodes_supported_images_and_rejects_invalid_payloads() {
         let png_bytes = b"\x89PNG\r\n\x1a\nfake";

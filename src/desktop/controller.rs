@@ -36,7 +36,7 @@ pub(super) struct Live {
     pending: Option<Phase>,
 }
 impl Live {
-    fn bump(&mut self) {
+    pub(super) fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
     fn observe_status(&mut self, result: Result<Status>) {
@@ -141,6 +141,23 @@ impl Live {
         }
         "正在认证并建立安全隧道…".into()
     }
+    pub(super) fn forced_password_policy(&self) -> Option<ec_compat::password::PasswordPolicy> {
+        if self.phase() != Some(Phase::Failed) {
+            return None;
+        }
+        let status = self.status.as_ref()?;
+        status
+            .password_policy
+            .clone()
+            .or_else(|| {
+                status
+                    .logs
+                    .iter()
+                    .rev()
+                    .find_map(|line| ec_compat::password::PasswordPolicy::from_log(line))
+            })
+            .filter(ec_compat::password::PasswordPolicy::required)
+    }
     pub(super) fn last_failure_detail(&self) -> Option<String> {
         if self.phase() != Some(Phase::Failed) {
             return None;
@@ -158,6 +175,10 @@ impl Live {
             let text = text
                 .split_once(ec_compat::password::POLICY_MARKER)
                 .map_or(text, |(head, _)| head.trim());
+            let text = text
+                .strip_suffix("；请运行 easy-connect change-password。")
+                .unwrap_or(text)
+                .trim();
             let text = text.strip_prefix("Error: ").unwrap_or(text).trim();
             (!text.is_empty()).then(|| text.to_owned())
         })
@@ -645,6 +666,28 @@ mod tests {
         let initial_rev = live.revision;
         live.observe_status(Ok(live.status.clone().unwrap()));
         assert_eq!(live.revision, initial_rev);
+
+        let expired = Live {
+            readiness: Readiness::Ready,
+            status: Some(Status {
+                phase: Phase::Failed,
+                password_policy: Some(ec_compat::password::PasswordPolicy {
+                    mask: 2,
+                    min_length: 6,
+                    remaining_days: Some(0),
+                }),
+                logs: std::collections::VecDeque::from([
+                    "[2026-12-20 19:40:00] Error: VPN 密码已过期，请修改密码；请运行 easy-connect change-password。PASSWORD_POLICY:{\"mask\":2,\"min_length\":6,\"remaining_days\":0}".into(),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            expired.last_failure_detail().as_deref(),
+            Some("VPN 密码已过期，请修改密码")
+        );
+        assert!(expired.forced_password_policy().is_some());
     }
 
     #[test]

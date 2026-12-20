@@ -92,13 +92,15 @@ impl AuthenticatedEngineSession {
             .as_str()
             .map(parse_sha256_pin)
             .transpose()?;
-        let (http, login, session_id, modulus, exponent) =
-            authenticate_http_interactive(config, username, password, on_challenge)?;
+        let outcome = authenticate_http_interactive(config, username, password, on_challenge)?;
         let mut pending = PendingSession {
-            http: Some(http),
+            http: Some(outcome.http),
             logout_path: required_endpoint(config, "logout")?.to_owned(),
         };
-        let password_policy = crate::password::PasswordPolicy::from_login(&login)?;
+        let password_policy = match outcome.password_policy {
+            Some(policy) => Some(policy),
+            None => crate::password::PasswordPolicy::from_login(&outcome.login)?,
+        };
         if let Some(policy) = &password_policy {
             if policy.required() {
                 return Err(Error(format!(
@@ -108,8 +110,9 @@ impl AuthenticatedEngineSession {
                 )));
             }
         }
-        let modern_session = ModernSessionId::from_bytes(session_id.as_bytes())?;
-        let status_query = SessionStatusQuery::new(session_id, modulus, exponent);
+        let modern_session = ModernSessionId::from_bytes(outcome.session_id.as_bytes())?;
+        let status_query =
+            SessionStatusQuery::new(outcome.session_id, outcome.modulus, outcome.exponent);
         let resource_path = required_endpoint(config, "resource_list")?.to_owned();
         let http = pending
             .http
@@ -348,23 +351,27 @@ fn required_endpoint<'a>(config: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| Error(format!("engine endpoint is missing {name}")))
 }
 
-pub(crate) fn authenticate_http(
-    config: &Value,
-    username: &str,
-    password: &str,
-) -> Result<(GatewaySession, Zeroizing<Vec<u8>>)> {
-    authenticate_http_interactive(config, username, password, |challenge| {
-        let label = match challenge.kind {
-            AuthChallengeKind::GraphicCaptcha => "图形验证码",
-            AuthChallengeKind::Sms => "短信验证码",
-            AuthChallengeKind::Token => "动态口令",
-            AuthChallengeKind::RadiusChallenge => "挑战认证",
-        };
-        Err(Error(format!(
-            "网关要求进行{label}验证，当前操作不支持交互式输入"
-        )))
-    })
-    .map(|(http, login, _, _, _)| (http, login))
+pub(crate) struct HttpAuthOutcome {
+    pub http: GatewaySession,
+    pub login: Zeroizing<Vec<u8>>,
+    pub session_id: Zeroizing<String>,
+    pub modulus: Zeroizing<String>,
+    pub exponent: u64,
+    pub password_policy: Option<crate::password::PasswordPolicy>,
+}
+
+pub(crate) fn reject_interactive_challenge(
+    challenge: &AuthChallenge,
+) -> Result<AuthChallengeResponse> {
+    let label = match challenge.kind {
+        AuthChallengeKind::GraphicCaptcha => "图形验证码",
+        AuthChallengeKind::Sms => "短信验证码",
+        AuthChallengeKind::Token => "动态口令",
+        AuthChallengeKind::RadiusChallenge => "挑战认证",
+    };
+    Err(Error(format!(
+        "网关要求进行{label}验证，当前操作不支持交互式输入"
+    )))
 }
 
 trait AuthTransport {
@@ -526,6 +533,7 @@ fn run_auth_flow<T, F>(
     Zeroizing<String>,
     Zeroizing<String>,
     u64,
+    Option<crate::password::PasswordPolicy>,
 )>
 where
     T: AuthTransport,
@@ -543,9 +551,16 @@ where
     let mut need_refresh_params = false;
     let mut pending_error: Option<String> = None;
     let mut steps = 0_usize;
+    let mut observed_policy: Option<crate::password::PasswordPolicy> = None;
 
     let mut current_response: Zeroizing<Vec<u8>>;
     loop {
+        if need_refresh_params {
+            params = fetch_password_params(transport, password_config_path)?;
+            captcha_required |= params.captcha_enabled;
+            need_refresh_params = false;
+        }
+
         let mut rand_code = Zeroizing::new(String::new());
         if captcha_required {
             loop {
@@ -581,11 +596,6 @@ where
                     }
                 }
             }
-        }
-
-        if need_refresh_params {
-            params = fetch_password_params(transport, password_config_path)?;
-            need_refresh_params = false;
         }
 
         let password_material = Zeroizing::new(format!("{password}_{}", params.csrf.as_str()));
@@ -641,6 +651,9 @@ where
                 AuthState::SmsRequired | AuthState::TokenRequired | AuthState::CaptchaRequired
             )
         {
+            if let Ok(Some(policy)) = crate::password::PasswordPolicy::from_login(&login) {
+                observed_policy = Some(policy);
+            }
             current_response = login;
             break;
         }
@@ -649,6 +662,9 @@ where
     }
 
     loop {
+        if let Ok(Some(policy)) = crate::password::PasswordPolicy::from_login(&current_response) {
+            observed_policy = Some(policy);
+        }
         let summary = auth_summary(&current_response, "engine auth state")?;
         match summary.state {
             AuthState::Authenticated => {
@@ -663,6 +679,7 @@ where
                     session_id,
                     params.modulus,
                     params.exponent,
+                    observed_policy,
                 ));
             }
             AuthState::SmsRequired => {
@@ -773,6 +790,13 @@ where
                 }
             }
             AuthState::TokenRequired => {
+                let prefer_totp =
+                    parse_xml(&current_response, "token auth")
+                        .ok()
+                        .is_some_and(|doc| {
+                            first_descendant_text(doc.root_element(), "NextServiceSubType")
+                                .eq_ignore_ascii_case("totp")
+                        });
                 let mut token_error: Option<String> = None;
                 loop {
                     steps += 1;
@@ -796,37 +820,76 @@ where
                                 token_error = Some("请输入动态口令".into());
                                 continue;
                             }
-                            let mut form =
-                                BTreeMap::from([("svpn_inputtoken".into(), trimmed.to_owned())]);
-                            let primary = transport.request(
-                                "token_login",
-                                TOKEN_LOGIN_PATH,
-                                Method::POST,
-                                Some(&form),
-                            );
-                            form.values_mut().for_each(Zeroize::zeroize);
-                            let reply = match primary {
-                                Ok(bytes) => Zeroizing::new(bytes),
-                                Err(error)
-                                    if error.0 == "gateway token_login returned HTTP 404" =>
-                                {
-                                    let twfid = transport
-                                        .twfid()
-                                        .unwrap_or_else(|| Zeroizing::new("0".into()));
-                                    let mut alt = BTreeMap::from([
-                                        ("twfid".into(), twfid.as_str().to_owned()),
-                                        ("svpn_inputtoken".into(), trimmed.to_owned()),
-                                    ]);
-                                    let fallback = transport.request(
-                                        "totp_login",
-                                        TOTP_LOGIN_PATH,
-                                        Method::POST,
-                                        Some(&alt),
-                                    );
-                                    alt.values_mut().for_each(Zeroize::zeroize);
-                                    Zeroizing::new(fallback?)
+                            let reply = if prefer_totp {
+                                let twfid = transport
+                                    .twfid()
+                                    .unwrap_or_else(|| Zeroizing::new("0".into()));
+                                let mut totp_form = BTreeMap::from([
+                                    ("twfid".into(), twfid.as_str().to_owned()),
+                                    ("svpn_inputtoken".into(), trimmed.to_owned()),
+                                ]);
+                                let primary = transport.request(
+                                    "totp_login",
+                                    TOTP_LOGIN_PATH,
+                                    Method::POST,
+                                    Some(&totp_form),
+                                );
+                                totp_form.values_mut().for_each(Zeroize::zeroize);
+                                match primary {
+                                    Ok(bytes) => Zeroizing::new(bytes),
+                                    Err(error)
+                                        if error.0 == "gateway totp_login returned HTTP 404" =>
+                                    {
+                                        let mut alt = BTreeMap::from([(
+                                            "svpn_inputtoken".into(),
+                                            trimmed.to_owned(),
+                                        )]);
+                                        let fallback = transport.request(
+                                            "token_login",
+                                            TOKEN_LOGIN_PATH,
+                                            Method::POST,
+                                            Some(&alt),
+                                        );
+                                        alt.values_mut().for_each(Zeroize::zeroize);
+                                        Zeroizing::new(fallback?)
+                                    }
+                                    Err(error) => return Err(error),
                                 }
-                                Err(error) => return Err(error),
+                            } else {
+                                let mut form = BTreeMap::from([(
+                                    "svpn_inputtoken".into(),
+                                    trimmed.to_owned(),
+                                )]);
+                                let primary = transport.request(
+                                    "token_login",
+                                    TOKEN_LOGIN_PATH,
+                                    Method::POST,
+                                    Some(&form),
+                                );
+                                form.values_mut().for_each(Zeroize::zeroize);
+                                match primary {
+                                    Ok(bytes) => Zeroizing::new(bytes),
+                                    Err(error)
+                                        if error.0 == "gateway token_login returned HTTP 404" =>
+                                    {
+                                        let twfid = transport
+                                            .twfid()
+                                            .unwrap_or_else(|| Zeroizing::new("0".into()));
+                                        let mut alt = BTreeMap::from([
+                                            ("twfid".into(), twfid.as_str().to_owned()),
+                                            ("svpn_inputtoken".into(), trimmed.to_owned()),
+                                        ]);
+                                        let fallback = transport.request(
+                                            "totp_login",
+                                            TOTP_LOGIN_PATH,
+                                            Method::POST,
+                                            Some(&alt),
+                                        );
+                                        alt.values_mut().for_each(Zeroize::zeroize);
+                                        Zeroizing::new(fallback?)
+                                    }
+                                    Err(error) => return Err(error),
+                                }
                             };
                             sync_twfid_from_xml(transport, &reply, "token login");
                             let reply_summary = auth_summary(&reply, "token login")?;
@@ -901,18 +964,12 @@ where
     }
 }
 
-fn authenticate_http_interactive<F>(
+pub(crate) fn authenticate_http_interactive<F>(
     config: &Value,
     username: &str,
     password: &str,
     on_challenge: F,
-) -> Result<(
-    GatewaySession,
-    Zeroizing<Vec<u8>>,
-    Zeroizing<String>,
-    Zeroizing<String>,
-    u64,
-)>
+) -> Result<HttpAuthOutcome>
 where
     F: FnMut(&AuthChallenge) -> Result<AuthChallengeResponse>,
 {
@@ -944,7 +1001,7 @@ where
     let discovery_path = required_endpoint(config, "discovery")?;
     let password_config_path = required_endpoint(config, "password_config")?;
     let password_login_path = required_endpoint(config, "password_login")?;
-    let (login, session_id, modulus, exponent) = run_auth_flow(
+    let (login, session_id, modulus, exponent, password_policy) = run_auth_flow(
         &mut http,
         discovery_path,
         password_config_path,
@@ -953,7 +1010,14 @@ where
         password,
         on_challenge,
     )?;
-    Ok((http, login, session_id, modulus, exponent))
+    Ok(HttpAuthOutcome {
+        http,
+        login,
+        session_id,
+        modulus,
+        exponent,
+        password_policy,
+    })
 }
 
 #[cfg(test)]
@@ -1108,7 +1172,7 @@ mod auth_flow_tests {
             AuthChallengeResponse::Code(Zeroizing::new("bad1".into())),
             AuthChallengeResponse::Code(Zeroizing::new("ok99".into())),
         ]);
-        let (_, twfid, _, _) = run_auth_flow(
+        let (_, twfid, _, _, _) = run_auth_flow(
             &mut transport,
             "/por/login_auth.csp?apiversion=1",
             "/public/psw_config?apiversion=1",
@@ -1150,15 +1214,15 @@ mod auth_flow_tests {
                 expected_field: Some(("svpn_rand_code", "")),
                 response: Ok("<Auth><ErrorCode>20041</ErrorCode></Auth>".into()),
             },
-            MockStep::Image {
-                expected_path_prefix: "/por/rand_code.csp",
-                bytes: b"GIF89a123".to_vec(),
-                content_type: Some("image/gif"),
-            },
             MockStep::Xml {
                 expected_path_prefix: "/public/psw_config",
                 expected_field: None,
                 response: Ok(psw_config_xml(&modulus, "csrf2", 1)),
+            },
+            MockStep::Image {
+                expected_path_prefix: "/por/rand_code.csp",
+                bytes: b"GIF89a123".to_vec(),
+                content_type: Some("image/gif"),
             },
             MockStep::Xml {
                 expected_path_prefix: "/por/login_psw.csp",
@@ -1166,7 +1230,7 @@ mod auth_flow_tests {
                 response: Ok("<Auth><ErrorCode>1</ErrorCode></Auth>".into()),
             },
         ]);
-        let (_, twfid, _, _) = run_auth_flow(
+        let (_, twfid, _, _, _) = run_auth_flow(
             &mut transport,
             "/por/login_auth.csp?apiversion=1",
             "/public/psw_config?apiversion=1",
@@ -1274,7 +1338,7 @@ mod auth_flow_tests {
             AuthChallengeResponse::Code(Zeroizing::new("654321".into())),
             AuthChallengeResponse::Code(Zeroizing::new("123456".into())),
         ]);
-        let (_, twfid, _, _) = run_auth_flow(
+        let (_, twfid, _, _, _) = run_auth_flow(
             &mut transport,
             "/por/login_auth.csp?apiversion=1",
             "/public/psw_config?apiversion=1",
@@ -1298,6 +1362,49 @@ mod auth_flow_tests {
         assert!(seen[1].2.as_deref().unwrap().contains("已重新发送"));
         assert!(seen[2].2.as_deref().unwrap().contains("短信验证码错误"));
         assert_eq!(seen[3].0, AuthChallengeKind::Token);
+        assert!(transport.steps.is_empty());
+    }
+
+    #[test]
+    fn totp_subtype_and_earlier_password_policy_are_preserved_across_secondary_auth() {
+        let modulus = test_modulus_hex();
+        let mut transport = MockTransport::new([
+            MockStep::Xml {
+                expected_path_prefix: "/por/login_auth.csp",
+                expected_field: None,
+                response: Ok("<Auth><ErrorCode>1</ErrorCode><TwfID>0123456789abcdef</TwfID></Auth>".into()),
+            },
+            MockStep::Xml {
+                expected_path_prefix: "/public/psw_config",
+                expected_field: None,
+                response: Ok(psw_config_xml(&modulus, "csrf1", 0)),
+            },
+            MockStep::Xml {
+                expected_path_prefix: "/por/login_psw.csp",
+                expected_field: None,
+                response: Ok("<Auth><ErrorCode>2</ErrorCode><NextService>auth/token</NextService><NextServiceSubType>totp</NextServiceSubType><pwpErrorCode>2</pwpErrorCode></Auth>".into()),
+            },
+            MockStep::Xml {
+                expected_path_prefix: "/auth/token",
+                expected_field: Some(("svpn_inputtoken", "654321")),
+                response: Ok("<Auth><ErrorCode>1</ErrorCode></Auth>".into()),
+            },
+        ]);
+        let (_, twfid, _, _, policy) = run_auth_flow(
+            &mut transport,
+            "/por/login_auth.csp?apiversion=1",
+            "/public/psw_config?apiversion=1",
+            "/por/login_psw.csp?anti_replay=1&encrypt=1&apiversion=1",
+            "alice",
+            "pass",
+            |challenge| {
+                assert_eq!(challenge.kind, AuthChallengeKind::Token);
+                Ok(AuthChallengeResponse::Code(Zeroizing::new("654321".into())))
+            },
+        )
+        .unwrap();
+        assert_eq!(twfid.as_str(), "0123456789abcdef");
+        assert_eq!(policy.unwrap().mask, 2);
         assert!(transport.steps.is_empty());
     }
 
@@ -1326,7 +1433,7 @@ mod auth_flow_tests {
                 response: Ok("<Auth><ErrorCode>1</ErrorCode></Auth>".into()),
             },
         ]);
-        let (_, twfid, _, _) = run_auth_flow(
+        let (_, twfid, _, _, _) = run_auth_flow(
             &mut transport,
             "/por/login_auth.csp?apiversion=1",
             "/public/psw_config?apiversion=1",
